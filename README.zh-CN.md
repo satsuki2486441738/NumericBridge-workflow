@@ -66,6 +66,8 @@ python -B "$workflow/precision-compare/examples/compare_gradients.py"
 - **采集与优化**：`算力 × 任务 × 框架` 标准采集配方与内置适配器（`tools/recipe_lookup.py` + `skills/precision-compare/scripts/adapters/`）、原生扩散张量对比与分诊（`compare_tensors.py` / `triage.py`）以及可选 `cannbot` 算子优化接口（`skills/operator-optimize/scripts/cannbot_handoff.py`）。
 - **低 Token 上下文**：分层阶段手册（`stage-*.md`）、轻量语义 XML 红线边界与日志摘要（`tools/summarize_log.py`）。
 
+当前分支的 [Agent 续跑控制器](skills/precision-compare/references/automation.md#agent-continuation)可执行已绑定的计划、复验每次修复并按分支限制重试，也支持零模型调用的原生执行。
+
 [双端自动化](skills/precision-compare/references/automation.md)包括可执行计划、有界后台续跑、Ascend 910C 与 B200 的原生 vLLM 预检，以及经明确授权的最小推理证据交换。对已完成本地评测但卡在目录校验的旧案例，可[恢复正式预览](community/numeric-workflow-integration.md#recover-a-legacy-checkpoint)，无需重评或提交。
 
 ## 典型案例

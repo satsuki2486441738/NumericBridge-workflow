@@ -66,6 +66,8 @@ Workflow accelerators (`v0.3.1`):
 - **Capture & optimization**: `hardware × task × framework` recipes (`tools/recipe_lookup.py` + `skills/precision-compare/scripts/adapters/`), native diffusion tensor stages (`compare_tensors.py` / `triage.py`), and optional Ascend `cannbot` handoff (`skills/operator-optimize/scripts/cannbot_handoff.py`).
 - **Lean agent context**: Progressive-disclosure stage playbooks (`stage-*.md`), lightweight semantic XML guardrails, and log condensation (`tools/summarize_log.py`).
 
+In this checkout, [Agent continuation](skills/precision-compare/references/automation.md#agent-continuation) runs the bound plan, verifies each repair and tracks retry limits per branch. It also supports native-only runs with zero model calls.
+
 [Two-side automation](skills/precision-compare/references/automation.md) covers validated plans, bounded remote resume, native vLLM preflight on Ascend 910C and B200, and explicitly granted minimal inference evidence exchange. For a completed legacy case held at catalog validation, [recover its official preview](community/numeric-workflow-integration.md#recover-a-legacy-checkpoint) without reevaluating or submitting it.
 
 ## Typical cases

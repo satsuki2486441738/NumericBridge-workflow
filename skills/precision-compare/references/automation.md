@@ -44,6 +44,40 @@ Replace stage `argv`/`execution` with `remote_profile: "profiles/A-download.json
 - Unknown reservation → stop without refreshing; never edit the plan, switch workspaces, or delete receipts to bypass reconciliation.
 - Legacy bare PID/launcher records predate this protocol: verify/adopt their evidence with the original adapter before creating a new remote stage.
 
+## Agent continuation
+
+Run `python -B -m tools.continuation --config controller.json --workspace PRIVATE_CONTROLLER --summary` from a checkout or the installed Compare scripts directory. The controller runs a bound plan under `PRIVATE_CONTROLLER/native`, rechecks evidence after each client turn and persists its budgets across restarts. Start a new controller with this minimal configuration for a bound comparison that needs no model.
+
+```json
+{
+  "plan": "plan.json",
+  "completion_stage": "acceptance",
+  "max_calls": 0,
+  "budget_seconds": 600
+}
+```
+
+The plan path is relative to the config. The final stage must depend on every other stage, directly or transitively, and declare checks or an acceptance output. A standard acceptance gate accepts `pass` or `gap`. Add an explicit output check on `/verdict` if only `pass` qualifies. Completion covers the declared plan only. Apply the case delivery and repair requirements separately.
+
+| Optional setting | Use |
+| --- | --- |
+| `jobs: 2` | Run independent native stages concurrently within the grant. Default 1. Model turns stay serial. |
+| `retry_exit_codes: {"prepare-A":[75]}` | Only for an idempotent local command whose documented exit 75 means a transient failure. One retry reservation per named stage across restarts. No retries by default. Use the worker profile for remote retries. |
+| `poll_interval_seconds: 15` | Reconcile live reservations within the remaining time budget. Default stop for observation. Unknown ownership stops even with polling. |
+| `max_unchanged_calls: 1` | Skip the second attempt when the same action has no new verified prerequisite evidence. Default 2 allows a follow-up. |
+
+For model-assisted repair, set a positive `max_calls`, ordered `agent_stages` such as `["capture-A","acceptance"]`, and literal `agent_argv` such as `["/absolute/path/to/approved-client","{prompt}"]`. The caller supplies the approved noninteractive client. Use a fresh controller only for a new task or authorized configuration change, after reconciling outstanding work.
+
+```xml
+<controller>
+  <evaluate>Run ready stages, reconcile owners and check remaining budgets. Retry only a matching local failure with explicit permission.</evaluate>
+  <repair>Dispatch one allowed blocker. First attempts precede follow-ups. Break ties by agent_stages order. Read action paths relative to the plan root, the client working directory.</repair>
+  <verify>Run the plan again. Only verified prerequisite outputs count as evidence. Client text cannot certify success. Stop at completion, an unresolved blocker or a budget limit.</verify>
+</controller>
+```
+
+Keep client arguments, working files and receipts private. The controller records the decision in `state.json` (stage, attempt, evidence digest, retry reservations and stop reason). Check the full report for simultaneous blockers. Only reuse the original config and plan bytes when resuming. The engine participates in stage identities, so an upgrade can invalidate cached work.
+
 ## Native vLLM worker
 
 `python -B -m tools.native_vllm --profile NATIVE.json` validates the isolated interpreter, run space, fixed model manifest/caches, imports, and hardware (installs and downloads nothing). Add `--execute --run-dir {run}` to launch the case's **trusted collector** in the foreground.

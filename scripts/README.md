@@ -52,6 +52,18 @@ Use the first command on both revisions. Run the second on revisions supporting 
 Compare `acceptance_sha256`, routes and packet digests before comparing medians.
 The fixture runs real comparators and acceptance on synthetic CPU inputs. It counts CLI stdout tokens, static guide sizes and no-op client invocations. Actual model usage requires separate provider receipts.
 
+### Reproduce controller decisions
+
+Run [benchmark_continuation.py](benchmark_continuation.py) and its sibling workflow fixture from the same source directory against each clean checkout. Use the CPU microbenchmark dependencies above.
+
+```sh
+python -B /path/to/benchmark_continuation.py --policy default --trials 5 --output /path/to/default.json
+python -B /path/to/benchmark_continuation.py --policy parallel --trials 5 --output /path/to/parallel.json
+python -B /path/to/benchmark_continuation.py --policy single --trials 5 --output /path/to/single.json
+```
+
+Run only the default policy on older revisions. Parallel enables two native workers and one declared local retry in the transient fixture. Single additionally disables unchanged-action follow-ups. Compare terminal status, verified stages, verdicts and acceptance hashes first. The second-try fixture deliberately needs a follow-up. Prompt tokens count the exact controller-to-client argument. Normalized counts replace temporary case and checkout paths. Neither measures provider billing or client tool reads.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):

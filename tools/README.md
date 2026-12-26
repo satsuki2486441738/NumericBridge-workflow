@@ -27,7 +27,7 @@ from tools.community_search import load_index, search
 
 For Agent runs, use `python -B -m tools.workflow run --plan PLAN --workspace WORK --output NEW.json`.
 Inspect with `python -B -m tools.workflow status --plan PLAN --workspace WORK --summary`.
-The same flags work with `watch`. The continuation CLI supports `--summary` too.
+The same flags work with `watch`. The [Agent continuation controller](../skills/precision-compare/references/automation.md#agent-continuation) also supports `--summary`.
 Without flags the full report stays on stdout. See [reuse and refresh rules](../skills/precision-compare/references/automation.md#bind-and-run).
 
 ## Portable skills

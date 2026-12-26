@@ -455,6 +455,10 @@ def summarize_workflow(report):
 def _action(stage, reason, receipt=None, *, state="action_required"):
     result = dict(stage=stage['id'], skill=(receipt or {}).get('next_skill', stage['skill']),
                   reason=reason, inputs=stage['inputs'], depends_on=stage['depends_on'], state=state)
+    if receipt and state == 'action_required':
+        result['native_status'] = receipt['status']
+        if receipt['status'] == 'failed':
+            result['exit_code'] = receipt['returncode']
     if receipt and 'verdict' in receipt:
         result.update(verdict=receipt['verdict'], route=receipt['route'])
     if state == 'observe' and receipt and receipt.get('child_pid'):
@@ -524,7 +528,7 @@ def _finish(root, stage, receipt, key, completed, folder, command, workload):
 
 
 def _prepare(spec, root, stage, workspace, state, completed, entries, execute, forced, reserved, deadline,
-             live_dependents):
+             live_dependents, retry_failed):
     """Reuse or recover a ready stage, or return an action dict or a launch (key, identity, timeout)."""
     name, workload = stage['id'], spec.get('workload', {})
     latest = _latest(state, name)
@@ -567,7 +571,11 @@ def _prepare(spec, root, stage, workspace, state, completed, entries, execute, f
     if recovering_remote and not execute:
         return _action(stage, latest['reason'], latest,
                        state='observe_remote' if latest['status'] == 'remote_wait' else 'action_required')
-    if same and name not in forced and latest['status'] != 'completed' and not recovering_remote:
+    # A controller retry only releases the exact failed local attempt. Unlike
+    # refresh it never forces dependents or overrides an interrupted reservation.
+    retry = (same and 'remote_profile' not in stage and latest['status'] == 'failed'
+             and name in retry_failed and retry_failed[name] == (latest['run'], latest['returncode']))
+    if same and name not in forced and latest['status'] != 'completed' and not recovering_remote and not retry:
         return _action(stage, latest.get('reason', latest['status']), latest)
     if live_dependents:
         return _action(stage, 'waiting for live dependents: ' + ', '.join(sorted(live_dependents)),
@@ -584,7 +592,7 @@ def _prepare(spec, root, stage, workspace, state, completed, entries, execute, f
     return key, identity, min(stage['timeout'], remaining)
 
 
-def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None, jobs=1):
+def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None, jobs=1, retry_failed=None):
     completed, entries, actions = {}, [], []
     workload = spec.get('workload', {})
     forced = set(refresh)
@@ -628,7 +636,8 @@ def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None,
                         continue
                     reserved = observed_budget + sum(r['timeout'] for _, r, _ in running.values())
                     outcome = _prepare(spec, root, stage, workspace, state, completed, entries,
-                                       execute, forced, reserved, deadline, live_dependents.get(stage['id']))
+                                       execute, forced, reserved, deadline, live_dependents.get(stage['id']),
+                                       retry_failed or {})
                     if isinstance(outcome, dict) and outcome['state'] == 'budget' and running:
                         break  # wait for running stages to release their reserved budget
                     pending.remove(stage)
@@ -673,8 +682,8 @@ def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None,
     return _report(spec, state, entries, actions)
 
 
-def run_workflow(plan_path, workspace, refresh=(), time_budget_seconds=None, jobs=1):
-    """Execute missing stages and return their reusable outputs or the next skill action."""
+def run_workflow(plan_path, workspace, refresh=(), time_budget_seconds=None, jobs=1, *, retry_failed=None):
+    """Run missing stages. retry_failed maps local stage IDs to exact (failed run, exit code) pairs."""
     _require(time_budget_seconds is None or _positive(time_budget_seconds),
              'time_budget_seconds must be positive')
     _require(type(jobs) is int and jobs >= 1, 'jobs must be a positive integer')
@@ -685,7 +694,7 @@ def run_workflow(plan_path, workspace, refresh=(), time_budget_seconds=None, job
     with workspace_lock(workspace):
         state = _state(workspace, spec, root)
         _recover(workspace, state)
-        result = _walk(spec, root, stages, workspace, state, True, refresh, deadline, jobs)
+        result = _walk(spec, root, stages, workspace, state, True, refresh, deadline, jobs, retry_failed)
         _save(workspace, state)
         return result
 
