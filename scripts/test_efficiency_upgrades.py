@@ -18,6 +18,30 @@ import vllm_capture  # noqa: E402
 
 
 class EfficiencyUpgradesTests(unittest.TestCase):
+    def test_installed_bootstrap_points_to_real_recipes_and_unbound_stages(self):
+        import subprocess
+        from scripts.install import install_skills
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            install_skills(ROOT / 'skills', root / 'skills')
+            scripts = root / 'skills' / 'precision-compare' / 'scripts'
+            case = root / 'case'
+            result = subprocess.run([
+                sys.executable, '-B', '-m', 'tools.bootstrap_case', '--case-dir', str(case),
+                '--model', 'fixture', '--framework', 'vLLM', '--sides', 'A,B',
+                '--hardware-a', 'Ascend 910C', '--hardware-b', 'NVIDIA H200',
+            ], cwd=scripts, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertFalse(summary['runnable'])
+            self.assertEqual(summary['todo'], ['capture-A', 'capture-B', 'capture-A-repeat', 'check-exact'])
+            self.assertIn('bind', json.loads((case / 'case-state.json').read_text())['next_action'])
+            recipes = json.loads((case / 'recipe-lookup.json').read_text())
+            for side in ('side_a', 'side_b'):
+                self.assertTrue(Path(recipes[side]['recipes'][0]['doc_path']).is_file())
+                self.assertTrue(Path(summary['adapters'][side]).is_file())
+
     def test_extract_error_excerpt_strips_tqdm_and_keeps_traceback(self):
         noisy = '\n'.join([
             'Loading checkpoint shards:   0%|          | 0/4 [00:00<?, ?it/s]\rLoading checkpoint shards: 100%|██████████| 4/4 [00:02<00:00,  2.00it/s]',

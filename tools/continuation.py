@@ -7,7 +7,7 @@ verification checks. The client must support noninteractive invocation; use
 its resume command when continuing an existing conversation. No provider is
 configured, no desktop chat is addressed, and no automation is installed.
 Output: Durable model-call receipts and a status with a verified stop reason.
-CLI: python -B -m tools.continuation --config CONFIG --workspace WORKSPACE
+CLI: python -B -m tools.continuation --config CONFIG --workspace WORKSPACE [--summary]
 """
 import argparse
 import hashlib
@@ -15,13 +15,55 @@ import json
 from pathlib import Path
 import time
 
-from .conditions import load_json
+from .conditions import canonical, load_json
 from .record_run import record_run
-from .workflow import _plan, _positive, _save, run_workflow, workspace_lock
+from .workflow import _plan, _positive, _save, run_workflow, summarize_workflow, workspace_lock
 
 __all__ = ['continue_case']
 
 DONE = 'NumericBridge 链路已完成'
+
+
+def _progress_identity(stage, name, output, sources):
+    """Ignore timing and known source relocations only for the model retry limit.
+
+    Native cache keys, artifact hashes and validation always use the original bytes.
+    Bound parsing to small, verified JSON files. Other artifacts retain their hash.
+    """
+    identity = output['identity']
+    if (stage['skill'] != 'precision-compare' or name not in ('receipt', 'report')
+            or identity['kind'] != 'file' or identity['bytes'] > 1024 * 1024):
+        return identity
+    try:
+        with Path(output['path']).open('rb') as stream:
+            raw = stream.read(identity['bytes'] + 1)
+        if hashlib.sha256(raw).hexdigest() != identity['sha256']:
+            return identity
+        doc = json.loads(raw)
+        if not isinstance(doc, dict):
+            return identity
+        if name == 'receipt' and doc.get('ready') is True and 'wall_seconds' in doc:
+            del doc['wall_seconds']
+        elif (name == 'report' and doc.get('kind') in ('target-scores', 'distributions', 'tensors')
+              and isinstance(doc.get('sources'), dict)):
+            for side in ('side_a', 'side_b'):
+                path = doc['sources'].get(side)
+                if isinstance(path, str) and path in sources:
+                    doc['sources'][side] = sources[path]
+        else:
+            return identity
+        return dict(progress_sha256=hashlib.sha256(canonical(doc).encode()).hexdigest())
+    except (OSError, ValueError, RecursionError):
+        return identity
+
+
+def _verified_progress(stages, gate):
+    # Parallel completions can arrive in either order. Resolve source paths
+    # only to outputs that are themselves included in the progress snapshot.
+    verified = sorted((s for s in stages if s['id'] != gate), key=lambda s: s['id'])
+    sources = {v['path']: [s['id'], k] for s in verified for k, v in s['outputs'].items()}
+    return [[s['id'], {k: _progress_identity(s, k, v, sources) for k, v in s['outputs'].items()}]
+            for s in verified]
 
 
 def continue_case(config_path, workspace):
@@ -117,8 +159,7 @@ def continue_case(config_path, workspace):
                 return result('budget_exhausted', 'native command budget exhausted', report)
             # One request plus one nudge per unchanged action. Run paths, attempt
             # counters and free-text model replies do not count as progress.
-            verified = [[s['id'], {k: v['identity'] for k, v in s['outputs'].items()}]
-                        for s in report['stages'] if s['id'] != gate['id']]
+            verified = _verified_progress(report['stages'], gate['id'])
             for action in eligible:
                 identity = dict(stage=action['stage'], reason=action['reason'], verified=verified)
                 if sum(a['identity'] == identity for a in history) < 2:
@@ -155,12 +196,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     parser.add_argument('--workspace', required=True)
+    parser.add_argument('--summary', action='store_true', help='compact workflow details on stdout')
     args = parser.parse_args()
     try:
         report = continue_case(args.config, args.workspace)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc)), ensure_ascii=False))
         return 2
+    if args.summary and report['workflow'] is not None:
+        report['workflow'] = summarize_workflow(report['workflow'])
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     return 0 if report['status'] == 'completed' else 1
 

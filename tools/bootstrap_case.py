@@ -25,10 +25,10 @@ if str(ROOT) not in sys.path:
 
 from tools.case_state import template as state_template, validate as validate_state
 from tools.cpu_reference import plan_cpu_reference
-from tools.recipe_lookup import lookup_recipe
-from tools.workflow import init_plan
+from tools.recipe_lookup import COMPARE_DIR, lookup_recipe
+from tools.workflow import init_plan, unbound_stages
 
-_ADAPTER_DIR = ROOT / 'skills' / 'precision-compare' / 'scripts' / 'adapters'
+_ADAPTER_DIR = COMPARE_DIR / 'scripts' / 'adapters'
 
 
 def _write_new_json(path, doc):
@@ -151,7 +151,8 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     state = state_template()
     state.update(
         stage='community_lookup',
-        next_action='Run community search, collect side environment receipts, run check_env_parity.py, then launch workflow.py run --jobs 2',
+        next_action='Check community, verify environment parity, complete contracts and bind plan.json '
+                    'with case adapters before running the bound plan.',
         failure_policy='diagnose',
         completion_goal='restore_original_acceptance',
         stage_telemetry=dict(stages=[dict(stage='request', entered_at=now, exited_at=now, attempts=1, command_wall_seconds=0.0)]),
@@ -167,8 +168,9 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     for side in resolved_sides:
         _write_new_json(root / 'environments' / f'{side}.json', dict(env={}, path_prepend=[], argv_prefix=[]))
 
+    todo = unbound_stages(plan)
     return dict(
-        status='bootstrapped',
+        status='bootstrapped', runnable=not todo, todo=todo,
         case_dir=str(root),
         sides=resolved_sides,
         profile=profile,

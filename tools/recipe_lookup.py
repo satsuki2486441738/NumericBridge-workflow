@@ -15,7 +15,10 @@ from pathlib import Path
 import re
 import sys
 
-RECIPES_DIR = Path(__file__).resolve().parents[1] / 'skills' / 'precision-compare' / 'references' / 'recipes'
+_ROOT = Path(__file__).resolve().parents[1]
+# The exporter bundles tools/ inside precision-compare/scripts/.
+COMPARE_DIR = _ROOT.parent if (_ROOT / 'acceptance.py').is_file() else _ROOT / 'skills' / 'precision-compare'
+RECIPES_DIR = COMPARE_DIR / 'references' / 'recipes'
 _HW_RULES = (
     (re.compile(r'ascend|\b910[bc]\b|\bnpu\b', re.I), 'ascend'),
     (re.compile(r'nvidia|cuda|\bh[12]00\b|\bb200\b|\brtx\b|\ba100\b', re.I), 'nvidia'),

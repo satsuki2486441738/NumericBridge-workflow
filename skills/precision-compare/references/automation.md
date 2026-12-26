@@ -10,17 +10,20 @@ Run these commands from a pinned NumericBridge checkout (or, for core tools, the
 2. **Bind host overrides** in `bindings.json` (keyed by stage ID) with literal `argv` or `remote_profile`, declared `inputs`, `outputs`, and task-owned checks. Never mark a template runnable with unresolved commands. Validate offline:
    ```sh
    python -B -m tools.workflow bind --plan template.json --bindings bindings.json --output plan.json
-   python -B -m tools.workflow status --plan plan.json --workspace PRIVATE_WORKSPACE
+   python -B -m tools.workflow status --plan plan.json --workspace PRIVATE_WORKSPACE --summary
    ```
 3. **Execute** using the matching mode:
    - **Detached controller** (requires explicit background authorization; run on a persistent POSIX host, never a detached process on a queue-managed login node):
      ```sh
      python -B -m tools.workflow_controller start --plan plan.json --workspace PRIVATE_WORKSPACE --seconds 7200 --jobs 2
      ```
-   - **Supervised watch**: `python -B -m tools.workflow watch --plan plan.json --workspace PRIVATE_WORKSPACE --watch-seconds 7200 --jobs 2`
+   - **Supervised watch**: `python -B -m tools.workflow watch --plan plan.json --workspace PRIVATE_WORKSPACE --watch-seconds 7200 --jobs 2 --output NEW.json`
    - **Single pass / read-only**: `workflow run` advances one pass; `workflow status` launches and probes nothing.
 
+For `run`, `status` and `watch`, `--summary` returns counts, verdicts, routes and the next action. Use `--output NEW.json` to also save the full report outside inputs and run directories. Omit both flags for the original JSON interface. Inspect the full report for parallel blockers.
+
 **Recovery rules:**
+- New templates collect one independent same-side repeat per verified primary run. Unchanged resumes reuse it after hash checks. Use `--refresh capture-A-repeat` for another noise sample or `--refresh capture-A` for a new pair (substitute the actual side ID). Existing `cache: false` stages continue to execute on each run.
 - Keep the plan, workspace, and controller JSON report in the case checkpoint.
 - Restart the same controller with its recorded paths only if the **controller host** reboots or its process dies (a browser disconnect is not a reboot). No daemon, queue access, or unbounded retry is implied.
 

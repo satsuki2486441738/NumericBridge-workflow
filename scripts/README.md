@@ -38,6 +38,20 @@ At equal numerical acceptance and required coverage, a workflow revision must sh
 - **Tokens**: Sum reported input + output across all agent calls (including tool outputs and retries) with provider breakdown; never double-count cached/reasoning subtotals or treat missing usage as zero.
 - If neither metric improves reliably (repeat noisy runs if needed), report efficiency as unproven.
 
+### Reproduce the CPU microbenchmark
+
+Use Python 3.12 with NumPy and the optional `tiktoken` dependency. Preload `o200k_base` for offline runs.
+Run the same [benchmark script](benchmark_workflow.py) from each clean checkout. Keep result files outside the checkout.
+
+```sh
+python -B /path/to/benchmark_workflow.py --trials 3 --output /path/to/full.json
+python -B /path/to/benchmark_workflow.py --trials 3 --agent-output --output /path/to/compact.json
+```
+
+Use the first command on both revisions. Run the second on revisions supporting compact output.
+Compare `acceptance_sha256`, routes and packet digests before comparing medians.
+The fixture runs real comparators and acceptance on synthetic CPU inputs. It counts CLI stdout tokens, static guide sizes and no-op client invocations. Actual model usage requires separate provider receipts.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):

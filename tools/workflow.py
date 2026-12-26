@@ -6,7 +6,7 @@ Output: Verified receipts, next_action, runnable_actions and blocked_actions.
 Requires: Standard library/POSIX; status launches nothing; unchanged failures are retained; --refresh reruns selected stages and descendants.
 
 Details:
-CLI: workflow.py run|status --plan P --workspace W [--refresh STAGE ...]
+CLI: workflow.py run|status --plan P --workspace W [--summary] [--output NEW.json] [--refresh STAGE ...]
      [--time-budget-seconds S] [--jobs N];  workflow.py init --task inference|sft|rl
      --sides A,B --output NEW.json [--id ID] [--preflight SIDE ...] [--dtype DTYPE].
 Capture writes readiness unless a side needs --preflight. Fill the task's exact
@@ -18,6 +18,7 @@ Plan JSON: schema_version=1, id, root (relative to plan, default '.'), workload
 stages=[{id, skill:framework-adapt|precision-compare|precision-repair|operator-optimize,
 argv:[literal,...], inputs:[path,...], outputs:{name:relative_path},
 depends_on:[stage,...], timeout, side (default 'compare'), cache (default true),
+bind_run (include this stage's run path in downstream identities, default false),
 execution (record_run profile path or {artifact:STAGE:NAME}), env_keys:[name,...],
 checks:[{output, pointer:'/JSON/pointer', equals:V | min:X | max:Y | min+max}],
 on_check_failure:skill, acceptance_output:output_name}]. A named acceptance output
@@ -68,7 +69,7 @@ A local SSH exit is not remote terminal evidence; remote adapters must verify th
 exact remote owner before launch and provide checked outputs for remote completion.
 """
 
-__all__ = ['run_workflow', 'inspect_workflow', 'init_plan']
+__all__ = ['run_workflow', 'inspect_workflow', 'init_plan', 'summarize_workflow']
 import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -190,6 +191,7 @@ def _plan(path, spec=None):
         _require(isinstance(stage['side'], str) and ID.fullmatch(stage['side']), 'invalid stage side')
         stage.setdefault('cache', True)
         _require(type(stage['cache']) is bool, 'cache must be boolean')
+        _require(type(stage.get('bind_run', False)) is bool, 'bind_run must be boolean')
         outputs = stage.get('outputs')
         _require(isinstance(outputs, dict) and outputs, 'named outputs required')
         for key, value in outputs.items():
@@ -274,6 +276,10 @@ def _signature(stage, root, completed, workload):
             _require(actual == value['identity'], 'dependency output changed: ' + name + ':' + key)
             outputs[key] = actual
         deps[name] = dict(key=completed[name]['key'], outputs=outputs)
+        # Comparison reports refer to actual capture paths. A replacement
+        # capture with identical bytes still needs its own matched repeat.
+        if completed[name]['identity']['stage'].get('bind_run'):
+            deps[name]['run'] = completed[name]['run']
     execution = _execution(stage, root, completed)
     profile, child_env = load_execution(execution)
     programs = dict(command=stage['argv'][0])
@@ -295,9 +301,9 @@ def _signature(stage, root, completed, workload):
                 executables=executables, environment=environment)
 
 
-def _valid(receipt):
+def _outputs_valid(receipt):
     try:
-        return receipt['status'] == 'completed' and all(
+        return bool(receipt['outputs']) and all(
             not Path(v['path']).is_symlink()
             and Path(v['path']).resolve().is_relative_to(Path(receipt['run']).resolve())
             and fingerprint(v['path'], symlinks=False) == v['identity'] for v in receipt['outputs'].values())
@@ -422,6 +428,30 @@ def _entry(receipt, *, reused):
     return result
 
 
+def summarize_workflow(report):
+    """Project a full workflow report onto the fields needed for routing."""
+    stages = report['stages']
+    blocked = report['blocked_actions']
+    summary = {k: report[k] for k in ('id', 'status', 'attempts', 'spent_seconds', 'budget_seconds',
+                                      'watch', 'retry_after_seconds') if k in report}
+    summary.update(completed=len(stages), reused=sum(s['reused'] for s in stages),
+                   runnable=len(report['runnable_actions']), blocked=len(blocked), next_action=None)
+    action = report['next_action']
+    if action:
+        summary['next_action'] = {k: action[k] for k in (
+            'stage', 'skill', 'state', 'reason', 'failure_class', 'category', 'child_pid', 'run'
+        ) if k in action}
+    # Passing gates are completed stages. Other verdicts are blocked actions.
+    gates = [dict(stage=row.get('id') or row.get('stage'), verdict=row['verdict'],
+                  route=row['route'], run=row['run'])
+             for row in (*stages, *blocked) if 'verdict' in row and row.get('state') in (None, 'action_required')]
+    if gates:
+        summary['acceptance'] = gates
+        if action and any(gate['stage'] == action['stage'] for gate in gates):
+            summary['next_action'].pop('run', None)
+    return summary
+
+
 def _action(stage, reason, receipt=None, *, state="action_required"):
     result = dict(stage=stage['id'], skill=(receipt or {}).get('next_skill', stage['skill']),
                   reason=reason, inputs=stage['inputs'], depends_on=stage['depends_on'], state=state)
@@ -526,7 +556,11 @@ def _prepare(spec, root, stage, workspace, state, completed, entries, execute, f
             _validate_outputs(latest, stage, folder, key, root, completed, workload)
         _save(workspace, state)
         recovered = True
-    if (stage['cache'] or recovered or not execute) and name not in forced and same and _valid(latest):
+    if same and name not in forced and latest['status'] == 'needs_action' and not _outputs_valid(latest):
+        # A prior verdict without intact evidence cannot drive the next action.
+        same, latest = False, None
+    if ((stage['cache'] or recovered or not execute) and name not in forced and same
+            and latest['status'] == 'completed' and _outputs_valid(latest)):
         completed[name] = latest
         entries.append(_entry(latest, reused=True))
         return None
@@ -758,7 +792,7 @@ def init_plan(task, sides, plan_id=None, *, preflight_sides=(), dtype=None, mode
             cap_outputs = dict(packet='capture', scores='capture/scores.json', tensors='capture/tensors.json')
         capture = dict(id=f'capture-{side}', skill='precision-compare', side=side, depends_on=[],
                        argv=[cmd, '--output', '{run}/capture'], execution=execution,
-                       inputs=['inputs'], outputs=cap_outputs,
+                       inputs=['inputs'], outputs=cap_outputs, bind_run=True,
                        timeout=3600)
         if side in preflight_sides:
             stages.append(dict(id=preflight, skill='framework-adapt', side=side,
@@ -775,7 +809,9 @@ def init_plan(task, sides, plan_id=None, *, preflight_sides=(), dtype=None, mode
         stages.append(capture)
     a, b = sides
     first = captures[a]
-    repeat = dict(first, id=f'capture-{a}-repeat', cache=False, depends_on=[first['id']],
+    # Always collect an independent repeat on the first run. Resume only
+    # against the same verified primary, inputs and intact repeat artifacts.
+    repeat = dict(first, id=f'capture-{a}-repeat', cache=True, depends_on=[first['id']],
                   argv=[*first['argv'], '--side-id', f'{a}-repeat'])
     stages.append(repeat)
     left, right = captures[a]['id'], captures[b]['id']
@@ -846,6 +882,10 @@ def init_plan(task, sides, plan_id=None, *, preflight_sides=(), dtype=None, mode
                 workload=workload, stages=stages)
 
 
+def unbound_stages(plan):
+    return [s['id'] for s in plan['stages'] if any(x.startswith('TODO') for x in s.get('argv', []))]
+
+
 def bind_plan(template, bindings, output):
     """Fill an existing plan with trusted case-owned stage adapters; never execute it."""
     template, output = Path(template).resolve(), Path(output).resolve()
@@ -892,9 +932,12 @@ def main(argv=None):
     parser.add_argument('--preflight', action='append', default=[], metavar='SIDE',
                         help='add a separate preflight for this side (init only; repeatable)')
     parser.add_argument('--id')
-    parser.add_argument('--output')
+    parser.add_argument('--summary', action='store_true', help='compact stdout for run, status or watch')
+    parser.add_argument('--output', help='new plan for init/bind, or new full report file with compact stdout')
     args = parser.parse_args(argv)
     try:
+        _require(not args.summary or args.command in ('run', 'status', 'watch'),
+                 '--summary applies to run, status and watch')
         if args.command == 'bind':
             _require(args.plan and args.bindings and args.output, 'bind requires --plan, --bindings and --output')
             print(json.dumps(dict(plan=str(bind_plan(args.plan, args.bindings, args.output)), runnable=True)))
@@ -908,12 +951,15 @@ def main(argv=None):
             with Path(args.output).open('x') as stream:
                 json.dump(plan, stream, indent=2)
                 stream.write('\n')
-            print(json.dumps(dict(plan=str(Path(args.output).resolve()), todo=[s['id'] for s in plan['stages']
-                                  if any(x.startswith('TODO') for x in s['argv'])])))
+            print(json.dumps(dict(plan=str(Path(args.output).resolve()), todo=unbound_stages(plan))))
             return 0
         _require(not args.preflight and args.dtype is None and args.mode is None and args.profile is None and args.cpu_dtype is None,
                  '--preflight, --dtype, --mode, --profile and --cpu-dtype apply to init')
         _require(args.plan and args.workspace, 'run/status/watch require --plan and --workspace')
+        if args.output is not None:
+            target = Path(args.output)
+            _require(not os.path.lexists(target) and target.parent.is_dir(),
+                     '--output requires a new file in an existing directory')
         if args.command == 'watch':
             _require(not args.refresh and args.time_budget_seconds is None, 'watch does not refresh or replace its time budget')
             report = watch_workflow(args.plan, args.workspace, seconds=args.watch_seconds,
@@ -924,10 +970,19 @@ def main(argv=None):
                      '--refresh, --time-budget-seconds and --jobs apply to run')
             report = (run_workflow(args.plan, args.workspace, args.refresh, args.time_budget_seconds, args.jobs)
                       if args.command == 'run' else inspect_workflow(args.plan, args.workspace))
+        if args.output is not None:
+            with target.open('x', encoding='utf-8') as stream:
+                json.dump(report, stream, allow_nan=False)
+                stream.write('\n')
+        if args.summary or args.output is not None:
+            report = summarize_workflow(report)
+            if args.output is not None:
+                report['output'] = str(target)
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc))))
         return 2
-    print(json.dumps(report, allow_nan=False))
+    separators = (',', ':') if args.summary or args.output is not None else None
+    print(json.dumps(report, allow_nan=False, separators=separators))
     return 0 if report['status'] == 'completed' else 1
 
 

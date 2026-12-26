@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tools.continuation import continue_case
 from tools.workflow import init_plan, inspect_workflow, main, run_workflow
 
 
@@ -83,6 +84,113 @@ class WorkflowReadinessTests(unittest.TestCase):
 
 
 class WorkflowEngineTests(unittest.TestCase):
+    def test_uncached_capture_timing_and_report_paths_do_not_reset_model_limit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture = dict(id='capture-A-repeat', skill='precision-compare', timeout=5, cache=False,
+                           inputs=['data'], outputs=dict(receipt='receipt.json', scores='scores.json'),
+                           checks=[dict(output='receipt', pointer='/ready', equals=True)],
+                           argv=[sys.executable, '-c', """
+import json, sys
+from pathlib import Path
+run = Path(sys.argv[1])
+(run/'receipt.json').write_text(json.dumps(dict(ready=True, wall_seconds=int(run.name.rsplit("-attempt", 1)[1].split("-")[0]))))
+(run/'scores.json').write_text(Path('data').read_text())
+""", '{run}'])
+            compare = dict(id='compare-scores-noise', skill='precision-compare', timeout=5,
+                           depends_on=[capture['id']], outputs=dict(report='report.json'),
+                           argv=[sys.executable, '-c', """
+import json, sys
+from pathlib import Path
+doc = dict(kind='target-scores', sources=dict(side_b=sys.argv[1]), metrics=Path(sys.argv[1]).read_text())
+Path(sys.argv[2]).write_text(json.dumps(doc))
+""", '{artifact:capture-A-repeat:scores}', '{run}/report.json'])
+            gate = dict(id='gate', skill='precision-compare', timeout=5, depends_on=[compare['id']],
+                        outputs=dict(result='result'), checks=[dict(output='result', pointer='', equals=True)],
+                        argv=[sys.executable, '-c', 'from pathlib import Path; import sys; '
+                              'Path(sys.argv[1]).write_text("false")', '{run}/result'])
+            (root/'data').write_text('original')
+            (root/'plan.json').write_text(json.dumps(dict(schema_version=1, id='repeat', budget_seconds=60,
+                                                         stages=[capture, compare, gate])))
+            cfg = dict(plan='plan.json', agent_argv=[sys.executable, '-c', 'pass', '{prompt}'],
+                       agent_stages=['gate'], completion_stage='gate', max_calls=6, budget_seconds=60)
+            config, workspace = root/'config.json', root/'work'
+            config.write_text(json.dumps(cfg))
+            first = continue_case(config, workspace)
+            self.assertEqual(first['calls'], 2)
+            self.assertEqual(first['status'], 'blocked')
+            self.assertEqual(first['workflow']['attempts'], 9)
+            self.assertEqual(continue_case(config, workspace)['calls'], 2)
+            (root/'data').write_text('changed')
+            self.assertEqual(continue_case(config, workspace)['calls'], 4)
+
+    def test_repeat_reuse_tracks_the_verified_primary_run(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = init_plan('inference', ['A', 'B'], dtype='fp32')
+            by_id = stages(plan)
+            plan['stages'] = [by_id[name] for name in ('capture-A', 'capture-A-repeat', 'compare-scores-noise')]
+            (root / 'input').write_text('first')
+            for stage in plan['stages']:
+                stage.pop('execution', None)
+                stage.update(inputs=['input'], outputs={'receipt': 'receipt.json'},
+                             argv=[sys.executable, '-c', 'import sys; from pathlib import Path; '
+                                   'Path(sys.argv[1]).write_text(\'{"ready":true}\')', '{run}/receipt.json'])
+            path, workspace = root / 'plan.json', root / 'ws'
+            path.write_text(json.dumps(plan))
+
+            def execute(*refresh):
+                report = run_workflow(path, workspace, refresh=refresh)
+                self.assertEqual(report['status'], 'completed', report)
+                return report
+
+            first = execute()
+            self.assertEqual(first['attempts'], 3)
+            self.assertNotEqual(first['stages'][0]['run'], first['stages'][1]['run'])
+            self.assertEqual(execute()['attempts'], 3)
+            self.assertEqual(execute('capture-A-repeat')['attempts'], 5)
+            # Even a byte-identical replacement must bind to the new capture path.
+            Path(first['stages'][0]['outputs']['receipt']['path']).unlink()
+            self.assertEqual(execute()['attempts'], 8)
+            (root / 'input').write_text('second')
+            self.assertEqual(execute()['attempts'], 11)
+            self.assertEqual(execute('capture-A')['attempts'], 14)
+            by_id['capture-A-repeat']['cache'] = False
+            path.write_text(json.dumps(plan))
+            execute()
+            self.assertFalse(execute()['stages'][1]['reused'])
+
+    def test_summary_and_full_report_cli(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, workspace = root / 'plan.json', root / 'ws'
+            stage = dict(id='probe', skill='framework-adapt', timeout=5,
+                         outputs={'out': 'out'}, argv=[sys.executable, '-c',
+                             'import sys; print("private log"); sys.exit(1)'])
+            path.write_text(json.dumps(dict(schema_version=1, id='case', budget_seconds=20, stages=[stage])))
+
+            def cli(expected, command, *flags):
+                with redirect_stdout(io.StringIO()) as stdout:
+                    code = main([command, '--plan', str(path), '--workspace', str(workspace), *flags])
+                self.assertEqual(code, expected, stdout.getvalue())
+                return json.loads(stdout.getvalue())
+
+            preview = cli(1, 'status', '--summary')
+            self.assertEqual(preview['next_action']['state'], 'runnable')
+            self.assertFalse(workspace.exists())
+            self.assertEqual(cli(2, 'run', '--output', str(path))['status'], 'error')
+            self.assertFalse(workspace.exists())
+            full = root / 'result.json'
+            result = cli(1, 'run', '--output', str(full))
+            self.assertEqual(result['output'], str(full))
+            self.assertNotIn('private log', json.dumps(result))
+            detail = json.loads(full.read_text())
+            self.assertIn('private log', json.dumps(detail))
+            self.assertEqual(result['next_action']['failure_class'], detail['next_action']['failure_class'])
+            self.assertEqual(result['next_action']['stage'], 'probe')
+            self.assertEqual(cli(1, 'watch', '--watch-seconds', '5', '--summary')['attempts'], 1)
+            self.assertEqual(cli(1, 'status'), detail)
+
     def test_observe_live_child_without_blocking_independent_capture(self):
         def stage(name, side, depends_on=()):
             return dict(id=name, side=side, skill='precision-compare', depends_on=list(depends_on),

@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from tools.workflow import init_plan, inspect_workflow, run_workflow
+from tools.workflow import init_plan, inspect_workflow, run_workflow, summarize_workflow
 
 
 COMPARE = Path(__file__).resolve().parents[1] / 'skills' / 'precision-compare' / 'scripts'
@@ -194,9 +194,25 @@ class WorkflowAcceptanceTests(unittest.TestCase):
                         self.assertEqual(result['status'], 'completed')
                         row = next(stage for stage in result['stages'] if stage['id'] == 'acceptance')
                     self.assertEqual((row['verdict'], row['route']), (verdict, route))
+                    compact = summarize_workflow(result)
+                    self.assertEqual(compact['acceptance'], [dict(stage='acceptance', verdict=verdict,
+                                                                 route=route, run=row['run'])])
+                    if skill:
+                        self.assertEqual(compact['next_action']['skill'], skill)
+                    else:
+                        self.assertIsNone(compact['next_action'])
                     report = json.loads(Path(row['outputs']['acceptance']['path']).read_text())
                     self.assertEqual(report['dtype'], dtype)
                     self.assertEqual(report['profile'], 'nb-default-v1')
+                if verdict == 'fail':
+                    # A failure must never point to changed or missing evidence.
+                    Path(row['outputs']['acceptance']['path']).unlink()
+                    snapshot = inspect_workflow(path, workspace)
+                    self.assertEqual(snapshot['next_action']['state'], 'runnable')
+                    self.assertNotIn('acceptance', summarize_workflow(snapshot))
+                    repaired = run_workflow(path, workspace)
+                    self.assertEqual(repaired['attempts'], result['attempts'] + 1)
+                    self.assertEqual(repaired['next_action']['verdict'], verdict)
 
     def test_comparators_only_suppress_nonzero_when_report_was_written(self):
         scripts = Path(__file__).resolve().parents[1] / 'skills' / 'precision-compare' / 'scripts'

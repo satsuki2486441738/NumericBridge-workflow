@@ -75,8 +75,8 @@ Execution, resource identity, and evidence transport live in shared `tools/` (th
   ```
 - **Workflow plans (`workflow.py`)**: Initialize via `workflow.py init --task inference|sft|rl|diffusion [--profile nb-default-v1|nb-diffusion-v1] --sides A,B --output plan.json` (`--task diffusion` automatically selects `nb-diffusion-v1`; or run `python -B -m tools.bootstrap_case` from checkout root), then execute concurrently:
   ```sh
-  python scripts/workflow.py run --plan task.json --workspace work [--jobs 2]
-  python scripts/workflow.py status --plan task.json --workspace work
+  python scripts/workflow.py run --plan task.json --workspace work --jobs 2 --output NEW.json
+  python scripts/workflow.py status --plan task.json --workspace work --summary
   ```
   - Declare adapter scripts, configs, and local runtime identity files in `inputs` (the engine hashes declared inputs/executables, not arbitrary CLI flags or installed packages—refresh identity files when remote runtimes change).
   - Declare the **full capture directory** as output so array/rank-log changes invalidate reuse.

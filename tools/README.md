@@ -23,6 +23,13 @@ from tools.community_search import load_index, search
 - **Dependencies**: Contracts live in module docstrings; most modules use only the standard library (`tools/minimal_exchange.py` requires NumPy for distribution-source operations; `tools/preflight_env.py` optionally uses `packaging.requirements` with a stdlib fallback).
 - **Invocation**: From a checkout root (or an installed `precision-compare/scripts/` directory), run `python -B -m tools.<module> --help` (e.g. `tools.workflow`, `tools.bootstrap_case`, `tools.summarize_log`). Core shared modules keep compatibility wrappers under `skills/precision-compare/scripts/`, while `v0.3.0+` helpers (`bootstrap_case`, `check_env_parity`, `cpu_reference`, `recipe_lookup`, `summarize_log`, `workflow_controller`, `native_vllm`, `remote_stage`, `minimal_exchange`, `strict_pr`) are invoked via `-m tools.<module>`; RSI imports `tools` directly.
 
+### Compact workflow reports
+
+For Agent runs, use `python -B -m tools.workflow run --plan PLAN --workspace WORK --output NEW.json`.
+Inspect with `python -B -m tools.workflow status --plan PLAN --workspace WORK --summary`.
+The same flags work with `watch`. The continuation CLI supports `--summary` too.
+Without flags the full report stays on stdout. See [reuse and refresh rules](../skills/precision-compare/references/automation.md#bind-and-run).
+
 ## Portable skills
 
 Use the [download and verification steps](../README.md#getting-started) to install
