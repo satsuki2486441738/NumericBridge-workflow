@@ -61,7 +61,7 @@ Load only the active guide. Each guide owns its commands and evidence requiremen
 
 ```xml
 <stage id="diagnosis">
-  <action>Use diagnosis_state.py next. Localize from coarse boundaries before fine-grained capture.</action>
+  <action>Follow diagnosis_state.py start or record --next. Use next for full detail. Localize from coarse boundaries before fine-grained capture.</action>
   <route when="recompare" to="comparison"/>
   <route when="repair" to="repair"/>
   <route when="localized operator eligible under operator_verdict.py" to="operator_optimization"/>

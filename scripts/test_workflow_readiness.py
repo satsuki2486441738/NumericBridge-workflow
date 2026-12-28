@@ -461,6 +461,25 @@ class ContinuationTests(unittest.TestCase):
                 result = self.execute()
                 self.assertEqual((result['status'], result['calls'], result['native_retries']), (expected, 0, 0))
 
+    def test_failed_acceptance_handoff_uses_only_the_verified_output_path(self):
+        gate = self.stage('gate')
+        gate.update(checks=[], acceptance_output='custom', outputs={'custom': 'verdict.json'})
+        gate['argv'][-1] = '{run}/verdict.json'
+        doc = dict(schema_version=1, kind='acceptance', verdict='fail', route='diagnose', passed=False,
+                   detail='private acceptance detail')
+        for route, expected in [('diagnose', 'verdict.json'), ('deliver', None)]:
+            self.ws = self.root / route
+            (self.root / 'gate').write_text(json.dumps(doc | dict(route=route)))
+            self.setup_case([gate], max_calls=1, agent_stages=['gate'])
+            self.assertEqual(self.execute()['calls'], 1)
+            state = json.loads((self.ws / 'state.json').read_text())
+            prompt = json.loads((Path(state['history'][0]['run']) / 'command.json').read_text())['argv'][-1]
+            data = json.loads(prompt.split('<action>')[1].split('</action>')[0])
+            self.assertNotIn('private acceptance detail', prompt)
+            self.assertEqual(data.get('acceptance_in_run'), expected)
+            if expected:
+                self.assertEqual(json.loads((self.root / data['run'] / expected).read_text()), doc)
+
     def test_invalid_config_and_unchecked_gates_rejected_before_launch(self):
         for change in [dict(jobs=True), dict(max_unchanged_calls=3), dict(max_calls=-1),
                        dict(retry_exit_codes={'gate': [0]}), dict(retry_exit_codes={'X': [75]}),

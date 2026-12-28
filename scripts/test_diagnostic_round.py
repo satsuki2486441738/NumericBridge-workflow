@@ -13,6 +13,83 @@ import unittest
 
 rounds = import_module('skills.precision-repair.scripts.diagnostic_round')
 diagnosis = import_module('skills.precision-repair.scripts.diagnosis_state')
+compare = import_module('skills.precision-compare.scripts.acceptance')
+triage = import_module('skills.precision-repair.scripts.triage').triage
+
+
+def scalars(**metrics):
+    return dict(kind='scalar-metrics', metrics=metrics)
+
+
+class TriageTests(unittest.TestCase):
+    def test_repeated_measurements_keep_failing_coordinates_in_both_orders(self):
+        bad = scalars(gradient_norm_ratio=2, gradient_cosine=1)
+        good = scalars(gradient_norm_ratio=1, gradient_cosine=1)
+        for order in ([('pre', bad), ('post', good)], [('post', good), ('pre', bad)]):
+            first = triage(compare.evaluate(order))['next']
+            self.assertEqual(first['evidence']['norm_ratio'], 2)
+            self.assertEqual(first['evidence']['report'], 'pre')
+        scores = scalars(target_logprob_mae=0, target_logprob_p99=0)
+        losses = dict(kind='scalar-metrics', objective_pairs={'policy': [1, 2], 'aux': [1, 1]})
+        result = triage(compare.evaluate([('losses', losses), ('scores', scores)]))['next']
+        self.assertEqual(result['evidence']['objective_rel'], .5)
+        self.assertEqual(result['evidence']['detail'], {'objective': 'policy'})
+
+    def test_absent_unjudged_unrelated_or_noisy_control_is_not_a_pass(self):
+        bad = scalars(gradient_norm_ratio=2)
+        for rows in [[('a', bad)], [('a', bad), ('b', scalars(gradient_cosine=1))],
+                     [('a', scalars(gradient_norm_ratio=2, gradient_cosine=None))]]:
+            result = triage(compare.evaluate(rows))['next']
+            self.assertIn('gradient_cosine', result['check'])
+            self.assertNotIn('denominator', result['cause'])
+        loss = scalars(objective_rel=.2)
+        self.assertNotIn('loss reduction', triage(compare.evaluate([('a', loss)]))['next']['cause'])
+        bad_scores = scalars(target_logprob_mae=.5, target_logprob_p99=1)
+        noisy = compare.evaluate([('loss', loss), ('scores', bad_scores)], noise=[('scores', 'rep', bad_scores)])
+        causes = [c['cause'] for c in triage(noisy)['candidates']]
+        self.assertIn('run-to-run nondeterminism', causes)
+        self.assertNotIn('loss reduction, mask or coefficient', causes)
+
+    def test_mixed_noise_is_not_the_scaling_evidence(self):
+        hard = scalars(gradient_norm_ratio=2, gradient_cosine=1)
+        noisy = scalars(gradient_norm_ratio=3, gradient_cosine=1)
+        report = compare.evaluate([('a', hard), ('b', noisy)], noise=[('b', 'rep', noisy)])
+        self.assertEqual(triage(report)['next']['evidence']['norm_ratio'], 2)
+        noise_only = compare.evaluate([('b', noisy)], noise=[('b', 'rep', noisy)])
+        self.assertEqual([c['cause'] for c in triage(noise_only)['candidates']], ['run-to-run nondeterminism'])
+
+    def test_sparse_error_never_pairs_different_reports(self):
+        a = scalars(target_logprob_mae=.1, target_logprob_p99=.6)
+        b = scalars(target_logprob_mae=.001, target_logprob_p99=.003)
+        self.assertEqual(triage(compare.evaluate([('a', a), ('b', b)]))['next']['cause'],
+                         'broad numerical difference')
+        a['metrics']['target_logprob_mae'] = .001
+        rows = [(key, dict(kind='target-scores', metrics={'max_coordinate': key})) for key in ('a', 'b')]
+        sparse = triage(compare.evaluate([('a', a), ('b', b)]), iter(rows))['next']['evidence']
+        self.assertEqual([e['max_coordinate'] for e in sparse if 'max_coordinate' in e], ['a'])
+
+    def test_iterable_reports_and_exact_aliases(self):
+        result = triage({}, iter([('r', {'kind': 'nonfinite_tensors'})]))
+        self.assertIn('nonfinite', result['next']['cause'])
+        for name in ('token-ids', 'token_ids'):
+            exact = dict(kind='exact-checks', checks={name: False})
+            first = triage(compare.evaluate([('exact', exact)]))['next']
+            self.assertIn('tokenizer', first['check'])
+            self.assertEqual(first['evidence']['name'], name)
+
+    def test_community_overlap_keeps_existing_pr_and_distinct_cases(self):
+        url = 'https://github.com/example/project/pull/10'
+        related = dict(id='A', issues=[dict(id='x', title='setting')])
+        match = dict(related, category='repair', title='setting')
+        defect = dict(case_id='A', issue_id='x', upstream_prs=[{'url': url}])
+        for matches in ([], [match, match]):
+            doc = dict(matches=matches, related=[related, related, dict(related, id='B')],
+                       known_defects=[defect, defect])
+            rows = triage({}, community={'structuredContent': doc})['candidates']
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]['evidence']['upstream_prs'], [url])
+            self.assertIn('existing_upstream_pr', rows[0]['check'])
+            self.assertNotIn('upstream_prs', rows[1]['evidence'])
 
 
 def digest(value):
@@ -40,7 +117,110 @@ def ledger(*checks, cap=120, count=4):
                 accelerator_seconds_limit=cap, check_limit=count, checks=list(checks))
 
 
+class DiagnosisCommandTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.state = self.root / 'state.json'
+        self.start = ['start', '--acceptance', 'acc.json', '--report', 'metrics.json', '--max-checks', '2']
+        self.metrics = scalars(gradient_norm_ratio=2, gradient_cosine=1)
+        self.acceptance = compare.evaluate([('metrics.json', self.metrics)])
+        (self.root / 'metrics.json').write_text(json.dumps(self.metrics))
+        (self.root / 'acc.json').write_text(json.dumps(self.acceptance))
+
+    def invoke(self, *args, code=0):
+        run = subprocess.run([sys.executable, '-IB', diagnosis.__file__, *args, '--state', self.state.name],
+                             cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(run.returncode, code, run.stderr or run.stdout)
+        return json.loads(run.stdout)
+
+    def record(self, hid, label, *more, code=0):
+        return self.invoke('record', '--next', '--hypothesis', hid, '--label', label, '--finding', 'test',
+                           *more, code=code)
+
+    def test_single_step_keeps_evidence_and_resumes_with_remaining_budget(self):
+        action = self.invoke(*self.start)
+        self.assertEqual(action['hypothesis']['evidence']['norm_ratio'], 2)
+        self.assertEqual(action['hypothesis']['id'], 'H1')
+        nxt = self.record('H1', 'ruled_out')
+        self.assertEqual((nxt.pop('recorded'), nxt['hypothesis']['id']), ('C1', 'H2'))
+        before = self.state.read_bytes()
+        self.assertEqual(self.invoke(*self.start), nxt)
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.record('H2', 'replay_invalid')['action'], 'stop')
+        self.assertEqual(self.invoke(*self.start)['reason'], 'check budget spent')
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state['hypotheses'][0]['status'], 'ruled_out')
+        self.assertEqual(len(state['checks']), 2)
+
+    def test_changed_inputs_and_budget_cannot_reset_progress(self):
+        (self.root / 'search.json').write_text(json.dumps({'matches': []}))
+        self.invoke(*self.start, '--community', 'search.json')
+        before = self.state.read_bytes()
+        for extra in ([], ['--community', 'search.json', '--case', 'x'],
+                      ['--community', 'search.json', '--max-checks', '3']):
+            self.assertIn('changed', self.invoke(*self.start, *extra, code=2)['reason'])
+        for name in ('search.json', 'acc.json', 'metrics.json'):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b' ')
+            self.assertIn('changed', self.invoke(*self.start, '--community', 'search.json', code=2)['reason'])
+            path.write_bytes(original)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_invalid_input_and_passing_acceptance_do_not_create_state(self):
+        for doc in ({}, self.acceptance | {'passed': True}, self.acceptance | {'route': 'deliver'},
+                    compare.evaluate([('good', scalars(gradient_norm_ratio=1))])):
+            (self.root / 'acc.json').write_text(json.dumps(doc))
+            self.invoke(*self.start, code=2)
+            self.assertFalse(self.state.exists())
+
+    def test_config_control_and_repair_gate_match_full_next(self):
+        self.invoke(*self.start)
+        self.assertEqual(self.record('H1', 'config_mismatch')['action'], 'recompare')
+        self.record('H1', 'config_corrected', code=2)
+        self.assertEqual(self.invoke('next')['action'], 'recompare')
+        nxt = self.record('H1', 'config_corrected', '--evidence', 'rerun.json')
+        self.assertEqual(nxt['action'], self.invoke('next')['action'])
+        self.assertEqual(nxt['action'], 'stop')
+
+    def test_native_trigger_and_compact_evidence(self):
+        trigger = dict(kind='native_failure', evidence='first.json', reproduction='repeat.json')
+        (self.root / 'native.json').write_text(json.dumps(trigger))
+        doc = dict(failure_class='index_out_of_bounds', evidence='x' * 1000)
+        (self.root / 'first.json').write_text(json.dumps(doc))
+        first = self.invoke('start', '--native-failure', 'native.json', '--report', 'first.json')
+        self.assertTrue(first['hypothesis']['evidence_in_state'])
+        self.assertNotIn('evidence', first['hypothesis'])
+        self.assertEqual(self.invoke('next')['hypothesis']['evidence']['evidence'], doc['evidence'])
+        self.assertEqual(self.record('H1', 'primary_cause_confirmed')['action'], 'repair')
+
+
 class DiagnosticRoundTests(unittest.TestCase):
+    def test_cost_ranking_is_opt_in_and_keeps_ties_in_declared_order(self):
+        full = check('full', 'native', estimate=110)
+        small = check('small', 'probe', estimate=5)
+        plan = ledger(full, small, check('offline-z'), check('offline-a'), count=1)
+        self.assertEqual(rounds.next_action(plan)['check_id'], 'full')
+        plan['selection'] = 'least_accelerator'
+        selected = rounds.next_action(plan)
+        self.assertEqual(selected['check_id'], 'offline-z')
+        self.assertEqual(selected['selection']['estimated_accelerator_seconds'], 0)
+        self.assertEqual(rounds.next_action(plan | {'checks': [full, small]})['check_id'], 'small')
+        with self.assertRaisesRegex(ValueError, 'selection'):
+            rounds.next_action(plan | {'selection': 'invalid'})
+
+    def test_cost_ranking_cannot_override_reconciliation_dependencies_or_limits(self):
+        job = check('busy', 'native', estimate=40, phase='running', job_receipt='receipt.json')
+        plan = ledger(job, check('wait', depends_on=['busy']), check('full', 'native', estimate=80),
+                      check('short', 'probe', estimate=20)) | dict(selection='least_accelerator')
+        result = rounds.next_action(plan)
+        self.assertEqual((result['action'], result['independent_check']), ('reconcile_running', 'short'))
+        self.assertEqual(result['deferred'], [dict(id='wait', reason='pending_dependency')])
+        for constraint in (dict(check_limit=1), dict(accelerator_seconds_limit=50)):
+            self.assertIsNone(rounds.next_action(plan | constraint)['independent_check'])
+
     def test_native_fault_enters_triage_state_and_round_without_acceptance(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

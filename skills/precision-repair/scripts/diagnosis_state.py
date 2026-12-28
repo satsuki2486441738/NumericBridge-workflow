@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Track diagnosis hypotheses, checks and stop conditions in diagnosis.json; render issues.md.
-Call: python scripts/diagnosis_state.py init|add|next|record|conclude|decide|audit|decisions|render --state diagnosis.json ...
+Call: python scripts/diagnosis_state.py start|init|add|next|record|conclude|decide|audit|decisions|render --state diagnosis.json ...
 Input: acceptance or native-failure evidence, triage reports, hypotheses and check results.
 Output: Durable state, the next diagnosis action, and an issues.md rendering.
 Requires: Standard library; atomic rewrites; ruled-out hypotheses are never proposed again.
 
 Details:
+start --state S (--acceptance A.json | --native-failure N.json) [--report R ...]
+  [--community SEARCH.json] [--case NAME] [--max-checks N]
+  Rank supplied JSON evidence and persist hypotheses in one step. Repeat with
+  the same inputs to resume. Prints a compact next action; next gives full detail.
 init --state S (--acceptance A.json | --native-failure N.json) [--triage T.json] [--case NAME] [--max-checks N]
   Native trigger: {"kind":"native_failure", "evidence":REF, "reproduction":REF}.
   Creates S (refuses to overwrite). Triage candidates become hypotheses H1..Hn in
@@ -20,8 +24,9 @@ next --state S -> {"action":"recompare",hypotheses:[IDs]} for an active supporte
   With no eligible diagnostic check, return {"action":"repair",hypotheses:[IDs]}
   for confirmed primary causes (handoff only if authorized), or {"action":"stop",reason}.
   None of these actions changes acceptance or grants resources.
-record --state S --hypothesis H --label LABEL --finding TEXT [--evidence P ...]
+record [--next] --state S --hypothesis H --label LABEL --finding TEXT [--evidence P ...]
   [--control TEXT] [--run-command TEXT] [--status STATUS] [--blocker access|budget|no_actionable_check]
+  With --next, return the check ID and compact next action after saving.
   Label -> status: not_reproduced/ruled_out -> ruled_out; primary_cause_confirmed,
   secondary_factor_confirmed/config_corrected -> confirmed; unresolved -> blocked;
   replay_invalid -> open; other labels -> supported. --status overrides except for
@@ -60,10 +65,13 @@ Exit: 0=ok (including next returning stop; read "action"), 1=audit found problem
 __all__ = ['init', 'add', 'next_action', 'record', 'conclude', 'decide', 'audit', 'render']
 import argparse
 from datetime import datetime, timezone
+import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 
 LABELS = ('config_mismatch', 'config_corrected', 'replay_invalid', 'local_source_candidate',
           'propagation_candidate', 'amplification_supported', 'local_source_confirmed', 'primary_cause_confirmed',
@@ -132,11 +140,20 @@ def _read(path):
     return state
 
 
-def _write(path, state):
+def _write(path, state, *, create=False):
     path = Path(path)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False, allow_nan=False) + '\n')
-    tmp.replace(path)
+    data = json.dumps(state, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
+    stream = NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data.encode('utf-8'))
+        if create:
+            path.hardlink_to(tmp)  # publish complete bytes only if still absent
+        else:
+            tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _hypothesis(state, hid):
@@ -146,7 +163,7 @@ def _hypothesis(state, hid):
     raise ValueError('unknown hypothesis: ' + hid)
 
 
-def init(path, acceptance=None, triage=None, case=None, max_checks=None, *, native_failure=None):
+def init(path, acceptance=None, triage=None, case=None, max_checks=None, *, native_failure=None, inputs=None):
     if Path(path).exists():
         raise ValueError('state exists: ' + str(path))
     if (acceptance is None) == (native_failure is None):
@@ -167,8 +184,78 @@ def init(path, acceptance=None, triage=None, case=None, max_checks=None, *, nati
                  trigger=trigger, hypotheses=[], checks=[], conclusion=None)
     for c in (triage or {}).get('candidates', []):
         add(state, c['cause'], c['check'], c.get('cost', 'native'), 'triage', evidence=c.get('evidence'))
-    _write(path, state)
+        if c.get('tool'):
+            state['hypotheses'][-1]['tool'] = c['tool']
+    if inputs is not None:
+        state['inputs'] = inputs
+    _write(path, state, create=True)
     return state
+
+
+def _start(args):
+    """Resume only the same ordered inputs, without re-ranking or resetting spend."""
+    if (args.acceptance is None) == (args.native_failure is None) or args.triage is not None:
+        raise ValueError('start requires --acceptance or --native-failure; use init for precomputed triage')
+    if args.max_checks is not None and args.max_checks < 0:
+        raise ValueError('max-checks must be nonnegative')
+    path = Path(args.state)
+    prior = _read(path) if path.exists() else None
+    inputs = []
+
+    def read(role, name):
+        if name is None:
+            return None
+        raw = Path(name).read_bytes()
+        inputs.append(dict(role=role, path=str(Path(name).resolve()), sha256=hashlib.sha256(raw).hexdigest()))
+        if prior is None:
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError(f'{role} must be a JSON object')
+            return doc
+
+    acceptance = read('acceptance', args.acceptance)
+    native = read('native_failure', args.native_failure)
+    reports = [(p, read('report', p)) for p in args.report]
+    community = read('community', args.community)
+    if prior is not None:
+        if (prior.get('inputs') != inputs or prior.get('case') != args.case
+                or prior.get('max_checks') != args.max_checks):
+            raise ValueError('diagnosis inputs or budget changed; reconcile the saved state before starting a new case')
+        return prior
+    if acceptance is not None:
+        routes = {'fail': 'diagnose', 'noise_limited': 'stabilize', 'incomplete': 'recover_capture'}
+        verdict = acceptance.get('verdict')
+        if (acceptance.get('kind') != 'acceptance' or type(acceptance.get('schema_version')) is not int
+                or acceptance['schema_version'] != 1
+                or verdict not in routes or acceptance.get('passed') is not False
+                or acceptance.get('route') != routes[verdict]):
+            raise ValueError('start requires an unsuccessful v1 acceptance report with a matching route')
+    # The repair skill must work as an isolated script (-I) without Compare or sys.path edits.
+    spec = importlib.util.spec_from_file_location('nb_repair_triage', Path(__file__).resolve().with_name('triage.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ranked = module.triage(acceptance or {}, reports, community)
+    return init(path, acceptance, ranked, args.case, args.max_checks, native_failure=native, inputs=inputs)
+
+
+def _brief(state, recorded=None):
+    result = next_action(state)
+    if recorded:
+        result['recorded'] = recorded
+
+    def compact(h):
+        item = {k: v for k, v in h.items() if v is not None and not (
+            (k == 'source' and v == 'triage') or (k == 'status' and v == 'open'))}
+        if 'evidence' in item and len(json.dumps(item['evidence'], ensure_ascii=False)) > 480:
+            del item['evidence']
+            item['evidence_in_state'] = True
+        return item
+
+    if 'hypothesis' in result:
+        result['hypothesis'] = compact(result['hypothesis'])
+    if 'supported' in result:
+        result['supported'] = [compact(h) for h in result['supported']]
+    return json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
 
 def add(state, statement, check, cost='native', source='manual', parent=None, evidence=None):
@@ -448,7 +535,7 @@ def render(state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.partition('\n\nDetails:\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('init', 'add', 'next', 'record', 'conclude', 'decide', 'audit',
+    parser.add_argument('command', choices=('start', 'init', 'add', 'next', 'record', 'conclude', 'decide', 'audit',
                                              'decisions', 'render'))
     parser.add_argument('--state', required=True)
     entry = parser.add_mutually_exclusive_group()
@@ -460,6 +547,9 @@ def main(argv=None):
                  'upstream-main', 'upstream-release', 'upstream-pinned', 'pinned-ref', 'fixed-in', 'fixed-commit',
                  'upgrade-blocker', 'draft', 'operator-verdict', 'existing-pr', 'existing-case', 'case-dir'):
         parser.add_argument('--' + name)
+    parser.add_argument('--report', action='append', default=[])
+    parser.add_argument('--community')
+    parser.add_argument('--next', action='store_true', help='include next action after record')
     parser.add_argument('--run-command', dest='run_command')
     parser.add_argument('--cost', default='native')
     parser.add_argument('--max-checks', type=int)
@@ -468,19 +558,30 @@ def main(argv=None):
                         help='PR-draft check NAME=pass|fail|na (decide)')
     args = parser.parse_args(argv)
     try:
+        if args.next and args.command != 'record':
+            raise ValueError('--next is only used with record')
+        if (args.report or args.community) and args.command != 'start':
+            raise ValueError('--report and --community are only used with start')
+        if args.command == 'start':
+            print(_brief(_start(args)))
+            return 0
         if args.command == 'init':
             load = lambda p: json.loads(Path(p).read_text())
-            init(args.state, load(args.acceptance) if args.acceptance else None,
-                 load(args.triage) if args.triage else None, args.case, args.max_checks,
-                 native_failure=load(args.native_failure) if args.native_failure else None)
-            print(json.dumps(next_action(_read(args.state)), ensure_ascii=False))
+            state = init(args.state, load(args.acceptance) if args.acceptance else None,
+                         load(args.triage) if args.triage else None, args.case, args.max_checks,
+                         native_failure=load(args.native_failure) if args.native_failure else None)
+            print(json.dumps(next_action(state), ensure_ascii=False))
             return 0
         state = _read(args.state)
         if args.command == 'add':
             print(add(state, args.statement, args.check, args.cost, args.source or 'manual', args.parent))
         elif args.command == 'record':
-            print(record(state, args.hypothesis, args.label, args.finding, args.evidence, args.control,
-                         args.run_command, args.status, args.blocker))
+            cid = record(state, args.hypothesis, args.label, args.finding, args.evidence, args.control,
+                         args.run_command, args.status, args.blocker)
+            response = _brief(state, cid) if args.next else cid
+            _write(args.state, state)
+            print(response)
+            return 0
         elif args.command == 'decide':
             upstream = {k: v for k, v in (('main', args.upstream_main), ('latest_release', args.upstream_release),
                                           ('pinned', args.upstream_pinned)) if v}
@@ -516,7 +617,7 @@ def main(argv=None):
                 sys.stdout.write(text)
             return 0
         _write(args.state, state)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc))))
         return 2
     return 0

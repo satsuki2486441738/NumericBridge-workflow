@@ -119,6 +119,19 @@ def main():
         # Maintain manifest validation/parity here, outside the user-facing example.
         def write(path, value):
             path.write_text(json.dumps(value, allow_nan=False) + '\n')
+        # The installed Repair entrypoint must find its own triage module under -I -S.
+        write(cwd / 'bad.json', dict(kind='scalar-metrics', metrics=dict(gradient_cosine=1, gradient_norm_ratio=2)))
+        write(cwd / 'good.json', dict(kind='scalar-metrics', metrics=dict(gradient_cosine=1, gradient_norm_ratio=1)))
+        isolated = [sys.executable, '-I', '-S', '-B']
+        subprocess.run(isolated + [str(installed / 'scripts/acceptance.py'), '--report', 'bad.json',
+                       '--report', 'good.json', '--exit-zero', '--output', 'acceptance.json'],
+                       cwd=cwd, env=env, capture_output=True, check=True, timeout=30)
+        repair = installed.parent / 'precision-repair/scripts/diagnosis_state.py'
+        start = isolated + [str(repair), 'start', '--acceptance', 'acceptance.json', '--state', 'diagnosis.json']
+        first = subprocess.run(start, cwd=cwd, env=env, capture_output=True, check=True, timeout=30)
+        if json.loads(first.stdout)['hypothesis']['evidence']['norm_ratio'] != 2:
+            raise ValueError('installed diagnosis lost the failed gradient check')
+
         check_root = cwd / 'manifest-check'
         check_root.mkdir()
         sides = {side: dict(precision=actual['precision']) for side, actual in capture['sides'].items()}

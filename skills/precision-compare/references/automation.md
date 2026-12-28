@@ -76,6 +76,8 @@ For model-assisted repair, set a positive `max_calls`, ordered `agent_stages` su
 </controller>
 ```
 
+For a verified nonpassing acceptance, resolve `action.acceptance_in_run` against `action.run`. Pass the resulting path to [Repair](../../precision-repair/SKILL.md#diagnose) when routed to diagnosis. The controller sends the path only. Stabilization and capture recovery stay in Compare.
+
 Keep client arguments, working files and receipts private. The controller records the decision in `state.json` (stage, attempt, evidence digest, retry reservations and stop reason). Check the full report for simultaneous blockers. Only reuse the original config and plan bytes when resuming. The engine participates in stage identities, so an upgrade can invalidate cached work.
 
 ## Native vLLM worker

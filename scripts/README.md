@@ -64,6 +64,16 @@ python -B /path/to/benchmark_continuation.py --policy single --trials 5 --output
 
 Run only the default policy on older revisions. Parallel enables two native workers and one declared local retry in the transient fixture. Single additionally disables unchanged-action follow-ups. Compare terminal status, verified stages, verdicts and acceptance hashes first. The second-try fixture deliberately needs a follow-up. Prompt tokens count the exact controller-to-client argument. Normalized counts replace temporary case and checkout paths. Neither measures provider billing or client tool reads.
 
+### Reproduce diagnosis decisions
+
+Run [benchmark_diagnosis.py](benchmark_diagnosis.py) once with two clean checkouts and the cached tokenizer.
+
+```sh
+python -B scripts/benchmark_diagnosis.py --baseline /path/to/previous --candidate . --trials 6 --output /path/to/new.json
+```
+
+Each block rotates three variants. The previous revision and the new split path both use `triage → init → record → next`. The compact path uses `start → record --next`. Each receives the same synthetic reports, real acceptance results and scripted findings. Inspect the saved stdout and per-case assertions before comparing block medians. Timing covers CLI subprocesses only. Tokens count stdout with `o200k_base`. The targeted checks exercise known edge cases and controls. They do not estimate field accuracy or model usage.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):

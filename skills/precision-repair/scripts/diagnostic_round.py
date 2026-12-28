@@ -162,6 +162,9 @@ def _resolve_checks(dependencies, settled, prior):
 def next_action(document):
     """Reconcile resolved checks before routing a new check or bounded delivery."""
     _schema(document)
+    selection = document.get('selection', 'declared')
+    if selection not in ('declared', 'least_accelerator'):
+        raise ValueError('selection must be declared or least_accelerator')
     trigger = _object(document.get('trigger'), 'trigger')
     trigger_kind = trigger.get('kind', 'acceptance')
     verdict = trigger.get('verdict')
@@ -273,13 +276,21 @@ def next_action(document):
         elif fingerprint in running_fingerprints:
             deferred.append(dict(id=cid, reason='pending_dependency'))
         elif finished + len(running) < count_cap and (estimate == 0 or spent + reserved + estimate <= cap):
-            runnable.append(cid)
+            runnable.append((cid, estimate))
         else:
             deferred.append(dict(id=cid, reason='budget'))
-    if running:
-        return dict(output, action='reconcile_running', jobs=running, independent_check=(runnable or [None])[0])
+    chosen = None
     if runnable:
-        return dict(output, action='run_check', check_id=runnable[0])
+        chosen = runnable[0][0]
+        if selection == 'least_accelerator':
+            # Filter first. min is stable, so ties retain the caller's order.
+            chosen, estimate = min(runnable, key=lambda pair: pair[1])
+            output['selection'] = dict(policy=selection, eligible=len(runnable),
+                                       estimated_accelerator_seconds=estimate)
+    if running:
+        return dict(output, action='reconcile_running', jobs=running, independent_check=chosen)
+    if chosen is not None:
+        return dict(output, action='run_check', check_id=chosen)
     if closure is not None:
         for entry in settled.values():
             if entry['usable_result']:

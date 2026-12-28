@@ -28,14 +28,14 @@ Run tools from this skill directory. Each tool's `--help` gives its interface. L
 
 ## Diagnose
 
-Run triage on existing evidence and initialize `diagnosis.json` (for a native failure, omit `--acceptance` in `triage.py` and pass `--report`, then pass `--native-failure TRIGGER.json` to `diagnosis_state.py init`):
+Start or resume on the same evidence. Use the returned action after each command.
 
 ```sh
-python scripts/triage.py --acceptance acceptance.json --report scores.json [--community search.json] --output triage.json
-python scripts/diagnosis_state.py init --state diagnosis.json --acceptance acceptance.json --triage triage.json
-python scripts/diagnosis_state.py next --state diagnosis.json
-python scripts/diagnosis_state.py record --state diagnosis.json --hypothesis H1 --label LABEL --finding TEXT --evidence PATH
+python scripts/diagnosis_state.py start --state diagnosis.json --acceptance acceptance.json --report scores.json --community search.json
+python scripts/diagnosis_state.py record --next --state diagnosis.json --hypothesis H1 --label LABEL --finding TEXT --evidence PATH
 ```
+
+Repeat `--report` for additional files. Omit unavailable optional inputs. For a reproduced native failure replace `--acceptance` with `--native-failure TRIGGER.json`. Use `next` for full detail or existing `init` states.
 
 Follow [stage-localize.md](references/stage-localize.md) for comparability checks, boundary narrowing, cross-replay attribution, hypothesis labels, and [diagnostic-round](references/diagnostic-round.md) budgeting. `diagnosis_state.py render --state diagnosis.json --output issues.md` writes `issues.md`.
 

@@ -16,6 +16,7 @@ python scripts/diagnostic_round.py probe --input probe-control.json
 | `schema_version` | `1` |
 | `trigger` | Acceptance `verdict: "fail"` or `"noise_limited"` + `evidence` (report ref), or a `native_failure` object (below) |
 | `accelerator_seconds_limit`, `check_limit` | Approved integer limits for this round (count accelerator-seconds across all devices) |
+| `selection` | Optional `declared` (default) or `least_accelerator` for interchangeable checks |
 | `prior_accelerator_seconds`, `prior_checks` | Optional spend/count outside `checks` charged to this budget (never double-count) |
 | `checks` | Checks in execution order, including negative, interrupted, and blocked checks |
 | `bounded_delivery` | Optional `established`, `not_established`, `reopen_when`, and nonempty `evidence` list |
@@ -49,7 +50,8 @@ Save this object to a JSON file and pass its file path to `diagnosis_state.py in
 
 ### Actions & delivery boundaries
 
-- `run_check` recommends the first eligible `planned` check (update state upon launch).
+- `run_check` recommends the first eligible `planned` check by default. Update state upon launch.
+- For equally useful alternatives, `least_accelerator` minimizes estimated accelerator-seconds among eligible checks. It also ranks independent work during reconciliation. Ties keep ledger order. Inspect `selection.eligible` and `selection.estimated_accelerator_seconds`. Estimates do not predict wall time or diagnostic value. Keep declared order when a particular check is more decisive.
 - `reconcile_running` reconciles active jobs without authorizing duplicate launches.
 - `summarize` requests either the supported boundary or a new discriminating check.
 - `deliver_bounded` requires zero running/eligible checks plus explicit evidence, limits, and restart condition. Put diagnostic-only/unusable results in fault notes, **never** in `bounded_delivery.evidence` for original attribution.
