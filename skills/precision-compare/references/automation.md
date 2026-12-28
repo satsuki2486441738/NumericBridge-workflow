@@ -80,6 +80,8 @@ For a verified nonpassing acceptance, resolve `action.acceptance_in_run` against
 
 Keep client arguments, working files and receipts private. The controller records the decision in `state.json` (stage, attempt, evidence digest, retry reservations and stop reason). Check the full report for simultaneous blockers. Only reuse the original config and plan bytes when resuming. The engine participates in stage identities, so an upgrade can invalidate cached work.
 
+For localized single-setting repairs with a finite set of authorized choices, use [bounded configuration repair](repair-loop.md) on the failed native workspace. This can run with zero model calls.
+
 ## Native vLLM worker
 
 `python -B -m tools.native_vllm --profile NATIVE.json` validates the isolated interpreter, run space, fixed model manifest/caches, imports, and hardware (installs and downloads nothing). Add `--execute --run-dir {run}` to launch the case's **trusted collector** in the foreground.

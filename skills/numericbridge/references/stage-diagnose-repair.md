@@ -23,6 +23,7 @@ Methods: [triage](../../precision-repair/SKILL.md#diagnose), [diagnostic rounds]
 Method: [repair and verification](../../precision-repair/SKILL.md#patch-and-verify).
 
 - Verify the smallest focused fix using `focused_verify.py` (`record_run` red/green receipt) and reuse single-change results before testing combinations.
+- For an approved finite set of single-setting repairs, [run bounded local trials](../../precision-compare/references/repair-loop.md) after diagnosis. Keep failed trials and the exact verified change.
 - When `acceptance_restored`: set `delivery.execution_mode` to `patched` (requiring `focused_report`) or `operator_policy` (requiring `delivery.operator_optimization` validated with `operator_optimization.py` against `operator_verdict.py`; note `diagnosis_state.py decide --ownership numerical_policy` also requires `--operator-verdict`). Never close a `library_defect` still present upstream with `record_only`.
 - When a candidate is fit for original-workload verification, return to `comparison` under the frozen original workload and criterion (reusing unaffected valid captures). Keep baseline evidence alongside candidate results; separate focused results from original-workload acceptance.
 - If retest still fails and an untried in-scope check can change the decision, reopen `diagnosis` without weakening the criterion.

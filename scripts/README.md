@@ -74,6 +74,18 @@ python -B scripts/benchmark_diagnosis.py --baseline /path/to/previous --candidat
 
 Each block rotates three variants. The previous revision and the new split path both use `triage → init → record → next`. The compact path uses `start → record --next`. Each receives the same synthetic reports, real acceptance results and scripted findings. Inspect the saved stdout and per-case assertions before comparing block medians. Timing covers CLI subprocesses only. Tokens count stdout with `o200k_base`. The targeted checks exercise known edge cases and controls. They do not estimate field accuracy or model usage.
 
+### Reproduce repair decisions
+
+Run the same [repair fixture](benchmark_repair.py) from each clean checkout root. Use Python 3.12 with NumPy, tiktoken and the cached o200k_base tokenizer. Set SCRIPT to the absolute path of the new fixture. The command below uses the current checkout's tools.
+
+```sh
+python -B -c 'import runpy,sys; runpy.run_path(sys.argv.pop(1),run_name="__main__")' "$SCRIPT" --mode serial --output /path/to/fresh.json
+```
+
+Use `serial` on the previous checkout and `batch`, `native` and `prior` on the new checkout. Rotate modes across blocks. Serial is a scripted control using the existing focused and workflow primitives, with one decision per distinct trial. Batch returns that order once. Native uses the configured order. Prior also promotes a matching verified choice from the same block. All four reuse the stock regression and filter locally before full verification. The tight-budget fixture tests whether a better order can change the outcome.
+
+Timing covers repair after the failed comparison and diagnosis, including any scripted client processes. It excludes fixture creation, scoring and resume checks. Prompt counts measure only the generated request text. These synthetic CPU cases use real NumPy captures and the FP32 gate. Inspect per-attempt checks and identities before comparing latency. No provider, GPU or NPU is involved.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):

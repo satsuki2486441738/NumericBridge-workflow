@@ -24,6 +24,8 @@ Tools: [intervention effects](../scripts/replay.py),
 </repair>
 ```
 
+For one authorized local configuration field, [bounded repair](../../precision-compare/references/repair-loop.md) can reuse the stock regression, test choices and recheck the original workload. Keep both receipts for the final change.
+
 ## Focused-verification record
 
 For a changed final candidate, generate and validate the `focused-verification` JSON automatically from `record_run` receipts via [focused_verify.py](../../precision-compare/scripts/focused_verify.py) (`run` or `from-runs`), put its path in `focused_report` on the checkpoint candidate entry, and include that path in `evidence`:

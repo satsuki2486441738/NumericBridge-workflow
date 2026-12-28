@@ -68,6 +68,8 @@ python -B "$workflow/precision-compare/examples/compare_gradients.py"
 
 当前分支的 [Agent 续跑控制器](skills/precision-compare/references/automation.md#agent-continuation)可执行已绑定的计划、复验每次修复并按分支限制重试，也支持零模型调用的原生执行。[诊断工具](skills/precision-repair/SKILL.md#diagnose)可根据已有证据排列检查顺序，恢复输入一致的案例，并在记录检查结果时直接返回下一步。
 
+[自动修复](skills/precision-compare/references/repair-loop.md)可在授权的配置范围内逐个验证候选，淘汰无效方案并复验原工作负载。相同条件下，历史成功方案可以优先尝试。
+
 [双端自动化](skills/precision-compare/references/automation.md)包括可执行计划、有界后台续跑、Ascend 910C 与 B200 的原生 vLLM 预检，以及经明确授权的最小推理证据交换。对已完成本地评测但卡在目录校验的旧案例，可[恢复正式预览](community/numeric-workflow-integration.md#recover-a-legacy-checkpoint)，无需重评或提交。
 
 ## 典型案例
