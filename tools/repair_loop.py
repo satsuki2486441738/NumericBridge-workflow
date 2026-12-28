@@ -16,7 +16,7 @@ from .continuation import _ancestors
 from .contribution_contract import DIGEST, SLUG
 from .focused_verify import from_runs, validate_focused
 from .record_run import record_run
-from .workflow import (_digest, _plan, _positive, _require, _save, _signature,
+from .workflow import (_digest, _number, _plan, _positive, _require, _save, _signature,
                        fingerprint, inspect_workflow, run_workflow, workspace_lock)
 
 __all__ = ['repair', 'rank_prompt']
@@ -106,6 +106,31 @@ def _choices(cfg, stock, failures, order):
     return result
 
 
+def _rank_replay(binding, path, original, choices):
+    """Only individually measured improvements with successful revert controls."""
+    report = load_json(path)
+    _require(binding['sha256'] == _hash(path) and binding['acceptance_sha256'] == _hash(original)
+             and report.get('kind') == 'interventions' and report.get('schema_version') == 2
+             and isinstance(binding['metric'], str) and binding['metric'] and report.get('metric') == binding['metric'],
+             'replay binding mismatch')
+    base, noise, lower = report['baseline'], report['noise'], report['lower_is_better']
+    _require(_number(base) and _number(noise) and noise >= 0 and type(lower) is bool
+             and report['repeat_band'] == 3 * noise and isinstance(report['factors'], dict),
+             'invalid replay measurements')
+    scores = {}
+    for name in choices:
+        row = report['factors'].get(name)
+        if not row or row.get('revert_status') != 'matches_baseline':
+            continue
+        value, revert = row['value'], row['revert_value']
+        _require(_number(value) and _number(revert), 'invalid replay control')
+        effect = (base - value) if lower else (value - base)
+        if (row['direction'] == 'improved' and _positive(effect) and effect == row['effect']
+                and effect > 3 * noise and abs(revert - base) <= 3 * noise):
+            scores[name] = effect
+    return {name: choices[name] for name in sorted(choices, key=lambda k: -scores.get(k, 0))}
+
+
 def _prior(directory, context, choices):
     """An old receipt only breaks ties between choices allowed for this failure."""
     if directory is not None:
@@ -182,6 +207,10 @@ class _Case:
             self.files.append(self.root / cfg['order'])
             order = load_json(self.files[-1])
         self.choices = _choices(cfg, self.stock, failures, order)
+        if 'replay' in cfg:
+            replay = cfg['replay']
+            self.files.append(self.root / replay['path'])
+            self.choices = _rank_replay(replay, self.files[-1], self.original_path, self.choices)
         focus = cfg['focused']
         _require(set(focus) <= {'argv', 'inputs', 'timeout', 'env_keys'}
                  and isinstance(focus['argv'], list) and all(isinstance(x, str) and '\0' not in x for x in focus['argv'])
@@ -396,7 +425,8 @@ def rank_prompt(config_path):
         safe = payload.replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
         return ('<task>Rank candidate IDs for this failed check. Use only the data. No tools.</task>\n'
                 '<evidence>' + safe + '</evidence>\n'
-                '<output>Only a JSON array of IDs in priority order. No commands or verdicts.</output>')
+                '<output>Return all keys of choices in priority order as a JSON array of strings. '
+                'Copy keys exactly. Omit values and prose.</output>')
 
 
 def repair(config_path, workspace, *, prefer=None, steps=None):

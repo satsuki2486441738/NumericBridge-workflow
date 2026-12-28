@@ -26,7 +26,7 @@ from tools.workflow import run_workflow
 ROOT = Path.cwd().resolve()
 PYTHON = [sys.executable, '-IB']
 METRIC = 'gradient_norm_ratio'
-MODES = ['serial', 'batch', 'native', 'prior']
+MODES = ['serial', 'batch', 'native', 'prior', 'replay']
 SCENARIOS = ['direct', 'masked', 'repeat', 'drift', 'no-solution', 'limit', 'tight']
 CHOICES = {'half': 'divide_by_two', 'rows': 'mean_all_rows', 'valid': 'mean_valid_rows'}
 REDUCE = """
@@ -188,7 +188,8 @@ def serial(root, decision, options, client):
                                  choices={k: CHOICES[k] for k in options}, rejected=rejected))
         prompt = ('<task>Choose one remaining candidate ID for this failed check. Use only the data. No tools.</task>\n'
                   '<evidence>' + payload + '</evidence>\n'
-                  '<output>Only a JSON array with one ID. No commands or verdicts.</output>')
+                  '<output>Return one key of choices as a JSON array of one string. '
+                  'Copy the key exactly. Omit values and prose.</output>')
         name, = client(prompt, options[:1])
         assert name in options
         options.remove(name)
@@ -221,6 +222,36 @@ def serial(root, decision, options, client):
     return 'budget_exhausted' if options else 'exhausted', trials
 
 
+def replay_order(root, decision):
+    """Re-evaluate the captured sum on CPU against a masked FP64 operand control."""
+    base = load_json(root / 'base/state.json')['history']
+    output = next(r for r in base if r['stage'] == 'capture')['outputs']['observed']
+    raw = Path(output['path']).read_bytes()
+    assert sha(raw) == output['identity']['sha256']
+    total = np.array(json.loads(raw))
+    batch = load_json(root / 'batch.json')
+    counts = batch['counts']
+    expected = np.mean(np.asarray(batch['rows'], dtype=np.float64)[np.array(counts, dtype=bool)], axis=0)
+
+    def error(divisor):
+        return float(np.linalg.norm(total/divisor - expected) / np.linalg.norm(expected))
+
+    runs = {}
+    for name, divisor in [('half', 2), ('rows', len(counts)), ('valid', sum(counts))]:
+        runs[name] = error(divisor)
+        runs['revert:' + name] = error(1)
+    # Repeated deterministic calculations on identical CPU operands.
+    spec = dict(metric='relative_l2', baseline=error(1), noise=abs(error(1)-error(1)), runs=runs)
+    save(root / 'interventions', spec)
+    tool = ROOT / 'skills/precision-repair/scripts/replay.py'
+    subprocess.check_output(PYTHON+[str(tool), 'interventions', '--spec', 'interventions',
+                                     '--output', 'effects'], cwd=root)
+    binding = dict(path='effects', metric=spec['metric'], sha256=sha((root / 'effects').read_bytes()),
+                   acceptance_sha256=sha(Path(decision).read_bytes()))
+    save(root / 'replay', dict(load_json(root / 'config'), replay=binding))
+    return root / 'replay'
+
+
 def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=None):
     decision, options = prepare(root, scenario, criterion)
     search = root / 'search'
@@ -239,6 +270,8 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
     else:
         from tools.repair_loop import rank_prompt, repair
         cfg = root / 'config'
+        if mode == 'replay':
+            cfg = replay_order(root, decision)
         if mode == 'batch':
             cfg = root / 'ranked'
             save(cfg, dict(load_json(root / 'config'), order='order'))
@@ -272,7 +305,9 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
         records.append(event)
     if provider is None:
         expected = {'limit': 'budget_exhausted', 'no-solution': 'exhausted'}.get(scenario, 'verified')
-        if scenario == 'tight' and mode != 'prior':
+        if scenario == 'limit' and mode == 'replay':
+            expected = 'verified'
+        if scenario == 'tight' and mode not in ('prior', 'replay'):
             expected = 'budget_exhausted'
         assert status == expected, (scenario, mode, status)
         assert (preferred == 'valid') == (mode == 'prior' and scenario in ('repeat', 'tight'))
@@ -281,6 +316,7 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
     focus = len(list((search / 'runs').glob('*/command.json')))
     assert focus == 1+len(trials)
     return dict(status=status, preferred=preferred, attempts=len(trials), records=records, contract=contract,
+                replays=int(mode == 'replay'), effects=load_json(root / 'effects') if mode == 'replay' else None,
                 commands=len(history)-4, focused=focus, ms=ms, calls=len(prompts),
                 prompt_tokens=sum(len(tokenizer.encode(p)) for p in prompts), prompts=prompts)
 

@@ -1,6 +1,7 @@
 """Check that intervention reports separate measured effects from repair claims."""
 
 from importlib import import_module
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -198,6 +199,26 @@ class RepairLoopTests(unittest.TestCase):
         self.assertIsNone(miss['preferred'])
         Path(self.ledger()['stop']['focused_report']).write_text('{}')
         self.assertIsNone(repair(cfg, self.root / 'fourth', prefer=self.search, steps=1)['preferred'])
+
+    def test_replay_promotes_only_controlled_improvements_and_cannot_certify(self):
+        cfg = self.prepare()
+        data = json.loads(cfg.read_text())
+        gate = self.ledger(self.root / 'baseline')['history'][-1]['outputs']['result']['identity']['sha256']
+        effects = replay.interventions(dict(metric='error', baseline=10, noise=0.5,
+                                            runs={'bad': 0, 'revert:bad': 5, 'good': 3, 'revert:good': 10,
+                                                  'partial': 1, 'revert:partial': 10, 'extra:bad': 0}))
+        path = self.root / 'effects'
+        path.write_text(json.dumps(effects))
+        data['replay'] = dict(path='effects', metric='error', acceptance_sha256=gate,
+                              sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        cfg.write_text(json.dumps(data))
+        result = repair(cfg, self.search)
+        self.assertEqual(self.ledger()['order'], ['partial', 'good', 'bad'])
+        self.assertEqual(self.ledger()['attempts'][0]['outcome'], 'fail')
+        self.assertEqual((result['status'], result['attempts']), ('verified', 2))
+        path.write_text(path.read_text() + ' ')
+        with self.assertRaisesRegex(ValueError, 'replay binding mismatch'):
+            repair(cfg, self.root / 'new')
 
     def test_candidate_and_wall_limits_do_not_reset(self):
         cfg = self.prepare(limit=1)
