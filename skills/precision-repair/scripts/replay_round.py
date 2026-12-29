@@ -13,7 +13,7 @@ need NumPy. No subprocesses or native jobs.
 """
 import argparse
 import fcntl
-from functools import cache
+from functools import cache, partial
 import importlib.util
 import json
 import os
@@ -182,7 +182,6 @@ def _brief(result, recorded):
 
 def _advance(plan, state, ledger, checks, row, *, resume):
     import numpy  # Check the optional dependency before reserving a check.
-    from zipfile import BadZipFile
 
     session = ledger['replay_session']
     receipt = os.path.relpath(state, plan.parent)
@@ -197,7 +196,7 @@ def _advance(plan, state, ledger, checks, row, *, resume):
         try:
             report = _cross(plan.parent, spec, session['files'])
             evidence = [spec]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, EOFError, BadZipFile) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError) as exc:
             report = dict(kind='replay_error', label='input_error', next='check saved replay inputs', detail=str(exc))
             evidence = [receipt]
         outcome, reason, followup = _classify(report)
@@ -266,11 +265,12 @@ def _cases(path):
     seen, cases = set(), {}
 
     def unique(file):
-        if file.exists():
-            stat = file.stat()
-            identity = (stat.st_dev, stat.st_ino)
-        else:
+        try:
+            info = file.stat()
+        except FileNotFoundError:
             identity = file.resolve()
+        else:
+            identity = (info.st_dev, info.st_ino)
         if identity in seen:
             raise ValueError('every input and state must be distinct: ' + str(file))
         seen.add(identity)
@@ -327,7 +327,9 @@ def batch(path, *, compact=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # A non-interactive runner has no terminal width to discover.
+    formatter = partial(argparse.RawDescriptionHelpFormatter, width=None if sys.stdout.isatty() else 78)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=formatter)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--input', type=Path)
     inputs.add_argument('--batch', type=Path, help='v1 manifest with independent cases or directories')

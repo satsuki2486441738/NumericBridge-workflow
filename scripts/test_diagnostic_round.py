@@ -638,6 +638,53 @@ class ReplayRoundTests(unittest.TestCase):
             self.assertEqual(self.auto(batch=True, compact=True, code=2)['status'], 'invalid')
             self.assertFalse(self.state.exists())
 
+    def test_unreadable_or_unsupported_arrays_pause_only_the_affected_case(self):
+        import shutil
+        import struct
+        from zipfile import ZipFile
+        import numpy as np
+        names = ['overflow', 'text', 'complex', 'truncated', 'damaged', 'valid']
+        for name in names:
+            folder = self.root / name
+            folder.mkdir()
+            for file in ('acceptance.json', 'round.json', 'up.json', 'leaf.json', 'operands.npz'):
+                shutil.copyfile(self.root / file, folder / file)
+            saved = folder / 'operands.npz'
+            if name == 'overflow':
+                self.write(name + '/up.json', self.spec | dict(k=10**400))
+            elif name == 'text':
+                with ZipFile(saved, 'w') as z:
+                    z.writestr('x.npy', b'no array here')
+            elif name == 'complex':
+                with np.load(saved) as arrays:
+                    data = dict(arrays)
+                np.savez(saved, **(data | dict(x=data['x'] + 1j)))
+            elif name == 'truncated':
+                saved.write_bytes(saved.read_bytes()[:40])
+            elif name == 'damaged':
+                with np.load(saved) as arrays:
+                    data = dict(arrays)
+                np.savez_compressed(saved, **data)
+                # Simulate damaged compressed data after a normal ZIP header.
+                content = bytearray(saved.read_bytes())
+                size, extra = struct.unpack_from('<HH', content, 26)
+                content[30 + size + extra] = 255
+                saved.write_bytes(content)
+            if name != 'valid':
+                run = subprocess.run([sys.executable, '-IB', replay.__file__, 'cross', '--spec', 'up.json',
+                                      '--output', 'report.json'], cwd=folder, capture_output=True, text=True)
+                with self.subTest(name=name):
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)['status'], 'error')
+                    self.assertFalse((folder / 'report.json').exists())
+        self.write('cases.json', dict(schema_version=1, directories=names, input='round.json', state='progress.json'))
+        results = self.auto(batch=True)['cases']
+        for name in names[:-1]:
+            self.assertEqual((results[name]['reason'], results[name]['budget']['checks_finished']), ('input_error', 1))
+            self.assertEqual(results[name]['action'], 'review')
+        self.assertEqual(results['valid']['reason'], 'local_source_candidate')
+        self.assertTrue(all(row['mode'] == 'summary' for row in self.auto(batch=True)['cases'].values()))
+
     def test_batch_isolates_invalid_inputs_and_resumes_independent_ledgers(self):
         self.write('limited.json', ledger(self.up, self.leaf, count=1))
         self.write('bad.json', ledger(self.up) | dict(check_limit=-1))

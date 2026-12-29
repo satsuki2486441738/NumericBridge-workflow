@@ -13,7 +13,7 @@ optional boolean mask [tokens]); a 1-D array is one token.
 cross spec: {"outputs":{"T(xT)":P,"T(xI)":P,"I(xT)":P,"I(xI)":P},
   "inputs":{"xT":P,"xI":P}, "self":{"T":[replay_P,captured_P],"I":[...]},
   optional "reference":{"xT":P,"xI":P} (FP64/analytic outputs), "mask":P, "k":3}
-P is a .npy path or "file.npz:array"; relative paths resolve from the spec.
+Use real arrays from .npy paths or "file.npz:array" relative to the spec.
 Metrics: R_T, R_I = self-replay distance; S_T = d(T(xT),I(xT)), S_I = d(T(xI),I(xI));
 P_T = d(T(xT),T(xI)), P_I = d(I(xT),I(xI)); C_in = d(xT,xI); C_natural = d(T(xT),I(xI));
 gain_T, gain_I = P / C_in. Noise floor n = max(R_T, R_I).
@@ -87,6 +87,8 @@ def _aliased(pair, base):
 
 def _vectors(value, mask):
     import numpy as np
+    if np.iscomplexobj(value):
+        raise ValueError('cosine replay requires real arrays')
     value = np.asarray(value, dtype=np.float64)
     if not value.ndim or not value.size:
         raise ValueError('need at least one token')
@@ -94,7 +96,8 @@ def _vectors(value, mask):
     value = value.reshape(1 if value.ndim == 1 else shape[0], -1)
     if mask is not None:
         mask = np.asarray(mask)
-        if mask.shape != (len(value),) or not ((mask == 0) | (mask == 1)).all() or not mask.any():
+        if (mask.shape != (len(value),) or np.iscomplexobj(mask)
+                or not ((mask == 0) | (mask == 1)).all() or not mask.any()):
             raise ValueError('a binary mask must select tokens on the paired token axis')
         if not value.flags.c_contiguous or not mask.all():
             value = value[mask.astype(bool, copy=False)]
@@ -151,21 +154,32 @@ def _reader(stack, base, verify):
         data = sources[path]
         if key and not hasattr(data, 'files'):
             raise ValueError('member references require an NPZ archive')
-        arrays[ref] = data[key or data.files[0]] if hasattr(data, 'files') else data
-        return arrays[ref]
+        array = data[key or data.files[0]] if hasattr(data, 'files') else data
+        if not isinstance(array, np.ndarray):
+            raise ValueError('expected a NumPy array in ' + str(ref))
+        arrays[ref] = array
+        return array
 
     return read
 
 
 def cross_replay(spec, base='.', *, reader=None, verify=None):
-    with ExitStack() as stack:
-        return _cross_replay(spec, base, reader or _reader(stack, base, verify))
+    from zipfile import BadZipFile
+    from zlib import error as DecompressionError
+
+    if reader is not None and verify is not None:
+        raise ValueError('provide a reader or a verifier, not both')
+    try:
+        with ExitStack() as stack:
+            return _cross_replay(spec, base, reader if reader is not None else _reader(stack, base, verify))
+    except (BadZipFile, DecompressionError, EOFError) as exc:
+        raise ValueError('unreadable replay archive: ' + str(exc)) from exc
 
 
 def _cross_replay(spec, base, get):
     mask = get(spec['mask']) if spec.get('mask') else None
     k = spec.get('k', 3)
-    if type(k) not in (float, int) or not math.isfinite(k) or k <= 0:
+    if type(k) not in (float, int) or not 0 < k <= sys.float_info.max:
         raise ValueError('k must be finite and positive')
     o = {key: get(spec['outputs'][key]) for key in ('T(xT)', 'T(xI)', 'I(xT)', 'I(xI)')}
     # The four output arrays remain alive for every S, P and C comparison.
@@ -318,7 +332,7 @@ def main(argv=None):
         with Path(args.output).open('x') as stream:
             json.dump(result, stream, indent=2, allow_nan=False)
             stream.write('\n')
-    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc))))
         return 2
     if args.command == 'interventions':
