@@ -127,7 +127,8 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True).strip()
 
 
-def prepare(root, scenario, criterion):
+def fixture(root, scenario, criterion, checkout=ROOT):
+    """Write the same immutable workload and permitted choices for different drivers."""
     root.mkdir()
     n = {'drift': 5, 'limit': 6}.get(scenario, 4)
     batch = dict(rows=np.arange(1, n*7+1).reshape(n, 7).tolist(),
@@ -151,7 +152,7 @@ def prepare(root, scenario, criterion):
         return dict(id=name, skill='precision-compare', argv=PYTHON+argv, timeout=10, inputs=inputs,
                     outputs=outputs, **kw)
 
-    scripts = ROOT / 'skills/precision-compare/scripts'
+    scripts = checkout / 'skills/precision-compare/scripts'
     arr, gate = (str(scripts / name) for name in ('array_compare.py', 'acceptance.py'))
     stages = [
         stage('reference', ['-c', REFERENCE, '{run}'], ['batch.json'], dict(grad='grad.npz', exact='exact')),
@@ -166,26 +167,6 @@ def prepare(root, scenario, criterion):
               [gate], dict(result='decision.json'), depends_on=['reference', 'metrics', 'capture'],
               acceptance_output='result')]
     save(root / 'plan', dict(schema_version=1, id='gradients', budget_seconds=60, stages=stages))
-    report = run_workflow(root / 'plan', root / 'base', jobs=2)
-    failure = report['next_action']
-    assert failure['verdict'] == 'fail'
-    decision = failure['outputs']['result']['path']
-    script = ROOT / 'skills/precision-repair/scripts/diagnosis_state.py'
-
-    def diagnose(*args):
-        return json.loads(subprocess.check_output(PYTHON+[str(script), *args, '--state', 'diag'], cwd=root))
-
-    hypothesis = diagnose('start', '--acceptance', decision)['hypothesis']
-    ratio = hypothesis['evidence']['norm_ratio']
-    # Confirm the scaling fault from operands independently of the proposed fixes.
-    assert 'scaling' in hypothesis['statement']
-    expected = batch.get('scale', sum(batch['counts'])*(1.25 if batch.get('additional_fault') else 1))
-    assert math.isclose(ratio, expected, rel_tol=1e-5)
-    finding = ('unscale divisor differs from applied loss scale' if scenario in SCALES
-               else 'sum is missing the active count denominator')
-    action = diagnose('record', '--next', '--hypothesis', hypothesis['id'], '--label', 'config_mismatch',
-                      '--evidence', decision, '--finding', finding)
-    assert action['action'] == 'recompare'
     options = list(CHOICES)
     if scenario == 'direct':
         options.reverse()
@@ -196,11 +177,41 @@ def prepare(root, scenario, criterion):
         options = [f'd{x}' for x in divisors]
         choices = [dict(id=k, value=v, when=METRIC) for k, v in zip(options, divisors)]
     cfg = dict(schema_version=1, plan='plan', baseline_workspace='base', request='request',
-               diagnosis='diag', hypothesis=hypothesis['id'], settings='stock.json', capture='capture',
+               diagnosis='diag', settings='stock.json', capture='capture',
                field=field, choices=choices, max_candidates=limit,
                focused=dict(argv=PYTHON+['-c', focus, '{settings}'], timeout=5, inputs=inputs),
                budget_seconds=60, jobs=2)
-    save(root / 'config', cfg)
+    return cfg, options
+
+
+def verify_scaling(root, hypothesis):
+    """Confirm the scaling fault from operands independently of proposed repairs."""
+    batch = load_json(root / 'batch.json')
+    ratio = hypothesis['evidence']['norm_ratio']
+    expected = batch.get('scale', sum(batch['counts'])*(1.25 if batch.get('additional_fault') else 1))
+    if 'scaling' not in hypothesis['statement'] or not math.isclose(ratio, expected, rel_tol=1e-5):
+        raise ValueError('scaling hypothesis disagrees with operand control')
+    return ('unscale divisor differs from applied loss scale' if 'scale' in batch
+            else 'sum is missing the active count denominator')
+
+
+def prepare(root, scenario, criterion):
+    cfg, options = fixture(root, scenario, criterion)
+    report = run_workflow(root / 'plan', root / 'base', jobs=2)
+    failure = report['next_action']
+    assert failure['verdict'] == 'fail'
+    decision = failure['outputs']['result']['path']
+    script = ROOT / 'skills/precision-repair/scripts/diagnosis_state.py'
+
+    def diagnose(*args):
+        return json.loads(subprocess.check_output(PYTHON+[str(script), *args, '--state', 'diag'], cwd=root))
+
+    hypothesis = diagnose('start', '--acceptance', decision)['hypothesis']
+    finding = verify_scaling(root, hypothesis)
+    action = diagnose('record', '--next', '--hypothesis', hypothesis['id'], '--label', 'config_mismatch',
+                      '--evidence', decision, '--finding', finding)
+    assert action['action'] == 'recompare'
+    save(root / 'config', dict(cfg, hypothesis=hypothesis['id']))
     return decision, options
 
 
@@ -212,7 +223,11 @@ def scripted(prompt, options):
 
 def serial(root, decision, options, client):
     cfg = load_json(root / 'config')
-    contract = load_json(root / 'request')['original_contract']
+    request = load_json(root / 'request')
+    contract = request['original_contract']
+    stock = load_json(root / 'stock.json')
+    field = cfg['field']
+    values = {r['id']: r['value'] for r in cfg['choices']}
     search = root / 'search'
     search.mkdir()
     native = search / 'native'
@@ -221,9 +236,10 @@ def serial(root, decision, options, client):
     trials = []
 
     def focus(name, path):
-        folder, cmd = record_run(search / 'runs', 'compare', name, 5, PYTHON+['-c', FOCUS, str(path)], cwd=root)
+        argv = [str(path) if a == '{settings}' else a for a in cfg['focused']['argv']]
+        folder, cmd = record_run(search / 'runs', 'compare', name, 5, argv, cwd=root)
         result = load_json(folder / 'stdout.bin')
-        assert result['settings_sha256'] == sha(path.read_bytes()) and result['defect_id'] == 'denominator'
+        assert result['settings_sha256'] == sha(path.read_bytes()) and result['defect_id'] == request['defect_id']
         assert cmd['returncode'] == int(result['verdict'] == 'fail')
         return folder, result['verdict']
 
@@ -233,17 +249,17 @@ def serial(root, decision, options, client):
     while options and len(trials) < cfg['max_candidates']:
         doc = load_json(decision)
         failed = [{k: r[k] for k in ('name', 'value', 'accept')} for r in doc['checks'] if r['result'] == 'fail']
-        payload = canonical(dict(field='reduction', stock='sum', failed=failed,
-                                 choices={k: CHOICES[k] for k in options}, rejected=rejected))
+        payload = canonical(dict(field=field, stock=stock[field], failed=failed,
+                                 choices={k: values[k] for k in options}, rejected=rejected))
         prompt = ('<task>Choose one remaining candidate ID for this failed check. Use only the data. No tools.</task>\n'
                   '<evidence>' + payload + '</evidence>\n'
                   '<output>Return one key of choices as a JSON array of one string. '
                   'Copy the key exactly. Omit values and prose.</output>')
-        name, = client(prompt, options[:1])
+        name, = client(prompt, options[:1]) if client else options[:1]
         assert name in options
         options.remove(name)
         settings = search / f'{name}.json'
-        save(settings, dict(load_json(root / 'stock.json'), reduction=CHOICES[name]))
+        save(settings, dict(stock, **{field: values[name]}))
         change = sha(settings.read_bytes())
         trial = dict(id=name, change_sha256=change)
         trials.append(trial)
@@ -251,8 +267,10 @@ def serial(root, decision, options, client):
         if verdict == 'fail':
             rejected[name] = trial['outcome'] = 'focused_fail'
             continue
-        proof = from_runs('denominator', contract['base_sha256'], change, red, after, case_dir=root)
-        save(search / f'{name}-focused.json', validate_focused(proof))
+        proof = from_runs(request['defect_id'], contract['base_sha256'], change, red, after, case_dir=root)
+        focused = search / f'{name}-focused.json'
+        save(focused, validate_focused(proof))
+        trial.update(settings=str(settings), focused_report=str(focused))
         spec = load_json(root / 'plan')
         spec['root'] = str(root)
         capture, gate = spec['stages'][1], spec['stages'][-1]

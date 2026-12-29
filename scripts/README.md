@@ -128,6 +128,18 @@ Use the same fixture and invocation above with `--mode adaptive`. The default re
 
 Add `--suite unscale` for five loss-scaling cases with no replay adapter. Compare `native`, `batch` and `adaptive`. The scripted client orders divisors by distance to the measured norm ratio. The policy forecasts a 21.2 s remote call. Only actual local client time is included in the CPU measurements. The fixture checks the native gate, trial caps, no-solution controls, preservation of inputs and zero-command resume. Inspect the recorded decisions and compare success before timing.
 
+### Compare the repair handoff
+
+Run [benchmark_handoff.py](benchmark_handoff.py) with the same dependencies and three clean checkouts. The previous version must support adaptive repair.
+
+```sh
+python -B -m scripts.benchmark_handoff --baseline /path/to/original --previous /path/to/previous --candidate . --trials 7 --output /path/to/new.json
+```
+
+Each block rotates seven interfaces over eight CPU cases. The original uses an external serial loop over its workflow and focused checks. Both this control and `informed` on the previous version get an external inverse scaling rule. Compare `previous` to `legacy` with identical flags, then `handoff` with automatic evidence preparation, `scaled` with declared scaling and `joined` with a supplied finding. The stand-in ranker runs locally. Check that both unsolved cases stay unresolved and that all methods verify the same exact changes.
+
+Time the stock workload, diagnosis commands, repair including the original retest, external ordering and evidence assembly. Time resume separately. Exclude fixture creation, operand interpretation, writing the config, scoring and token counting. Count normalized commands and replies separately from config text and scripted ranking messages. The driver source is excluded. The results measure local process costs and text volume only.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):
