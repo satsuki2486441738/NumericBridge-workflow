@@ -1,16 +1,23 @@
 # Independent replay cases
 
-Use [automatic replay](offline-replay.md) in one process when multiple approved plans are ready together. Each case keeps its own grant, progress and files. Split shared limits before batching. Keep dependent checks together in one ledger.
+[Route](offline-replay.md) independent plans sequentially in one process. Split shared limits first. Keep dependent checks together in one ledger.
 
 ```sh
-python scripts/replay_round.py --batch cases.json
+python scripts/replay_round.py --batch cases.json --compact
 ```
+
+Use directory names as case IDs when filenames match.
 
 ```json
-{"schema_version":1,"cases":[
-  {"id":"A","input":"a/plan.json","state":"a/progress.json"},
-  {"id":"B","input":"b/plan.json","state":"b/progress.json"}
-]}
+{"schema_version":1,"directories":["a","b"],"input":"plan.json","state":"progress.json"}
 ```
 
-Use distinct IDs and files. Paths resolve from the manifest. The tool rejects duplicate plans and state aliases before execution. It processes cases sequentially and returns an action per ID in `cases`. Exit 2 flags an invalid manifest or a case with `status=invalid`. Check all entries because other cases can advance. Correct the affected input and resume with the same progress paths.
+For different paths, use explicit entries.
+
+```json
+{"schema_version":1,"cases":[{"id":"A","input":"a/plan.json","state":"a/progress.json"},{"id":"B","input":"other.json","state":"other-state.json"}]}
+```
+
+Use distinct IDs and files relative to the manifest. Duplicate plans and state aliases fail before execution. Check every ID in `cases`. Exit 2 flags an invalid manifest or `status=invalid` in a case. Other cases can advance. Resume with the same state paths.
+
+With `--compact`, merge `budget_per_case` into each budget. These values apply separately to each case. For a review without `next`, look up `next_by_reason[reason]`. Omit the flag for self-contained rows.

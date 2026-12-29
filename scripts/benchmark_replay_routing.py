@@ -1,4 +1,4 @@
-"""Rotate six diagnosis interfaces over the same CPU fixtures, including a shared-process control.
+"""Rotate seven diagnosis interfaces over the same CPU fixtures, including a shared-process control.
 
 Run with python -B -m scripts.benchmark_replay_routing from the candidate checkout.
 Measure CLI processes only. Count stdout, normalized commands and the group manifest
@@ -31,19 +31,22 @@ spec = importlib.util.spec_from_file_location('runner', sys.argv[1])
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 with open(sys.argv[2]) as stream:
-    items = json.load(stream)['cases']
-reports = {i['id']: runner.run(i['input'], i['state']) for i in items}
+    doc = json.load(stream)
+reports = {name: runner.run(name+'/'+doc['input'], name+'/'+doc['state']) for name in doc['directories']}
 print(json.dumps(dict(cases=reports), separators=(',', ':'), ensure_ascii=False, allow_nan=False))
 """
 ARMS = {'baseline': 'baseline', 'previous': 'previous', 'legacy': 'candidate',
-        'auto': 'candidate', 'shared': 'previous', 'batch': 'candidate'}
+        'auto': 'candidate', 'shared': 'previous', 'batch': 'candidate', 'compact': 'candidate'}
+GROUPED = ('shared', 'batch', 'compact')
 
 
 def invoke(enc, root, tools, arm):
-    grouped = arm in ('shared', 'batch')
+    grouped = arm in GROUPED
     args = ['--batch', 'cases.json'] if grouped else ['--input', 'plan.json', '--state', 'progress.json']
     if arm == 'auto':
         args.append('--auto')
+    if arm == 'compact':
+        args.append('--compact')
     prefix = ['shared.py'] if arm == 'shared' else []
     if prefix:
         args = ['cases.json']
@@ -100,7 +103,7 @@ def measure(root, cases, repo, arm, enc):
             controls[name] = facts['control']
     else:
         scheduler = module(tools / 'diagnostic_round.py')
-        groups = [None] if arm in ('shared', 'batch') else list(cases)
+        groups = [None] if arm in GROUPED else list(cases)
         for key in groups:
             folder = root if key is None else root / key
             names = list(cases) if key is None else [key]
@@ -113,11 +116,18 @@ def measure(root, cases, repo, arm, enc):
                 results = reply['cases'] if key is None else {key: reply}
                 require(list(results) == names, 'case routing')
                 for name, item in results.items():
+                    if arm == 'compact':
+                        common = reply.get('budget_per_case', {})
+                        require(not set(common).intersection(item['budget']), 'overlapping budget')
+                        item['budget'].update(common)
+                        if item.get('reason') in reply.get('next_by_reason', {}):
+                            require(item['action'] == 'review' and 'next' not in item, 'ambiguous advice')
+                            item['next'] = reply['next_by_reason'][item['reason']]
                     path = root / name / 'progress.json'
                     content = path.read_bytes() if path.exists() else None
                     require(before.setdefault(name, content) == content, 'resume rewrote progress')
                     result = inspect(root / name, name, cases[name]['fixture'], scheduler, item,
-                                     arm in ('auto', 'batch'), resume)
+                                     arm in ('auto', 'batch', 'compact'), resume)
                     require(controls.setdefault(name, result) == result, 'resume changed evidence')
     for name, check in controls.items():
         require(cases[name].setdefault('control', check) == check, f'{arm}/{name}: decision or metrics differ')
@@ -126,7 +136,7 @@ def measure(root, cases, repo, arm, enc):
 
 def run(repos, trials, enc):
     cases, events, blocks = {}, {}, []
-    manifest = dict(schema_version=1, cases=[dict(id=c, input=c+'/plan.json', state=c+'/progress.json') for c in CASES])
+    manifest = dict(schema_version=1, directories=list(CASES), input='plan.json', state='progress.json')
     with TemporaryDirectory() as folder:
         parent = Path(folder)
         inputs = parent / 'inputs'
@@ -156,7 +166,7 @@ def run(repos, trials, enc):
                             stdout_tokens=sum(c['stdout_tokens'] for c in trace['calls']),
                             argv_tokens=sum(c['argv_tokens'] for c in trace['calls']),
                             manifest_tokens=len(enc.encode_ordinary(encode(manifest).decode()))
-                            if name in ('batch', 'shared') else 0)
+                            if name in GROUPED else 0)
     return dict(cases=cases, events=events, blocks=blocks, summary=totals, manifest=manifest, shared_code=SHARED)
 
 
@@ -164,7 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for k in ('baseline', 'previous', 'candidate', 'output'):
         parser.add_argument('--' + k, required=True, type=Path)
-    parser.add_argument('--trials', type=int, default=6)
+    parser.add_argument('--trials', type=int, default=7)
     args = parser.parse_args()
     require(not args.output.exists() and args.trials >= 1, 'use a fresh output and positive trials')
     repos = {name: getattr(args, name).resolve() for name in ('baseline', 'previous', 'candidate')}

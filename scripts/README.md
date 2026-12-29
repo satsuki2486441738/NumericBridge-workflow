@@ -103,10 +103,10 @@ Timing covers CLI processes. It excludes generating inputs, the split client's l
 Use the same dependencies and an earlier checkout that has `replay_round.py`. Run [benchmark_replay_routing.py](benchmark_replay_routing.py) from the candidate checkout.
 
 ```sh
-python -B -m scripts.benchmark_replay_routing --baseline /path/to/original --previous /path/to/previous --candidate . --trials 12 --output /path/to/new.json
+python -B -m scripts.benchmark_replay_routing --baseline /path/to/original --previous /path/to/previous --candidate . --trials 14 --output /path/to/new.json
 ```
 
-Each block rotates six interfaces over the ten CPU cases above. Compare the split baseline, the previous and current per-case runners, automatic routing, a small Python loop over the previous runner and the [batch command](../skills/precision-repair/references/replay-batch.md). The loop shares imports to isolate process startup. Compare batch latency at the group level. Each saved report, decision, stop, budget and input digest must agree. Separate resume calls must preserve state bytes.
+Each block rotates seven interfaces over the ten CPU cases above. Compare the split baseline, the previous and current per-case runners, automatic routing, a small Python loop over the previous runner and the [batch command](../skills/precision-repair/references/replay-batch.md) with and without `--compact`. All three grouped arms use the same directory list. The loop shares imports to isolate process startup. Compare batch latency at the group level. Each saved report, decision, stop, budget and input digest must agree. Separate resume calls must preserve state bytes.
 
 Count the manifest once per group in addition to stdout and normalized command text. Timing covers CLI processes with ready plans and manifests. The driver source, scoring, setup, caller-side ledger updates and external tools are excluded. The fixture reports no model usage.
 

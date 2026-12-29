@@ -449,9 +449,11 @@ class ReplayRoundTests(unittest.TestCase):
             self.invoke(code=2)
             self.assertFalse(self.state.exists())
 
-    def auto(self, *, batch=False, code=0, no_site=False):
+    def auto(self, *, batch=False, compact=False, code=0, no_site=False):
         script = Path(rounds.__file__).with_name('replay_round.py')
         args = ['--batch', 'cases.json'] if batch else ['--auto', '--input', 'round.json', '--state', self.state.name]
+        if compact:
+            args.append('--compact')
         run = subprocess.run([sys.executable, '-IBS' if no_site else '-IB', str(script), *args],
                              cwd=self.root, capture_output=True, text=True)
         self.assertEqual(run.returncode, code, run.stderr or run.stdout)
@@ -588,6 +590,53 @@ class ReplayRoundTests(unittest.TestCase):
                 self.write('cases.json', dict(schema_version=1, cases=[a, b | change]))
                 self.assertEqual(self.auto(batch=True, code=2)['status'], 'invalid')
                 self.assertFalse(self.state.exists())
+
+    def test_batch_directory_form_and_compact_results_recover_independent_reports(self):
+        import shutil
+        names = ['first', 'second', 'waiting']
+        for i, name in enumerate(names):
+            directory = self.root / name
+            directory.mkdir()
+            for file in ('acceptance.json', 'up.json', 'leaf.json', 'operands.npz'):
+                shutil.copyfile(self.root / file, directory / file)
+            plan = ledger(self.up, self.leaf, count=i+2) | dict(prior_accelerator_seconds=i)
+            if i == 2:
+                plan['checks'].append(check('job', 'native', phase='running', estimate=4, job_receipt='job.json'))
+            self.write(name + '/plan.json', plan)
+        manifest = dict(schema_version=1, directories=names, input='plan.json', state='progress.json')
+        self.write('cases.json', manifest)
+        compact = self.auto(batch=True, compact=True)
+        self.assertEqual(compact['budget_per_case'], dict(accelerator_seconds_limit=120))
+        self.assertEqual(list(compact['next_by_reason']), ['local_source_candidate'])
+        self.assertEqual(compact['cases']['waiting']['budget']['accelerator_seconds_reserved'], 4)
+        self.assertFalse((self.root / 'waiting' / 'progress.json').exists())
+        # Run the same independent plans against fresh state files for full comparison.
+        self.write('cases.json', manifest | dict(state='alternate.json'))
+        plain = self.auto(batch=True)['cases']
+        for name, row in compact['cases'].items():
+            row['budget'].update(compact['budget_per_case'])
+            if row.get('reason') in compact['next_by_reason']:
+                row['next'] = compact['next_by_reason'][row['reason']]
+        self.assertEqual(compact['cases'], plain)
+
+    def test_compaction_never_conflates_distinct_advice_or_invalid_cases(self):
+        runner = import_module('skills.precision-repair.scripts.replay_round')
+        cases = dict(a=dict(action='review', reason='replay_invalid', next='check A', budget=dict(check_limit=3)),
+                     b=dict(action='review', reason='replay_invalid', next='check B', budget=dict(check_limit=3)),
+                     c=dict(status='invalid', reason='replay_invalid'))
+        self.assertEqual(runner.compact_batch(deepcopy(cases)), dict(cases=cases))
+        both = {k:deepcopy(cases[k]) for k in ('a','b')}
+        result = runner.compact_batch(both)
+        self.assertNotIn('next_by_reason', result)
+        self.assertEqual(result['cases']['b']['next'], 'check B')
+
+    def test_invalid_directory_forms_do_not_initiate_replay(self):
+        manifest = dict(schema_version=1, directories=['.'], input='round.json', state='progress.json')
+        for change in (dict(cases=[]), dict(input=''), dict(state='../progress.json'),
+                       dict(directories=['.', './']), dict(directories=[]), dict(directories=[None])):
+            self.write('cases.json', manifest | change)
+            self.assertEqual(self.auto(batch=True, compact=True, code=2)['status'], 'invalid')
+            self.assertFalse(self.state.exists())
 
     def test_batch_isolates_invalid_inputs_and_resumes_independent_ledgers(self):
         self.write('limited.json', ledger(self.up, self.leaf, count=1))

@@ -2,8 +2,8 @@
 """Advance a trusted diagnostic ledger over saved cross-replay arrays (POSIX).
 
 Call: python scripts/replay_round.py --auto --input round.json --state progress.json
-Batch: python scripts/replay_round.py --batch cases.json
-Input: v1 ledger for a failed numerical comparison. An offline row with
+Batch: python scripts/replay_round.py --batch cases.json [--compact]
+Input: v1 ledger. For failed numerical acceptance, an offline row with
 cross_replay="spec.json" tests whether this boundary is a local-source candidate.
 Output: next action and budget. Auto returns summary, single or chain. Omit
 --auto for the original numerical-failure interface with all new IDs.
@@ -250,6 +250,17 @@ def _cases(path):
     manifest = json.loads(path.read_bytes())
     rounds._schema(manifest)
     items = manifest.get('cases')
+    if 'directories' in manifest:
+        directories = manifest['directories']
+        if 'cases' in manifest or not isinstance(directories, list):
+            raise ValueError('supply either cases or a list of directories')
+        files = {k: rounds._text(manifest.get(k), k) for k in ('input', 'state')}
+        if any(Path(name).name != name or name == '..' for name in files.values()):
+            raise ValueError('use plain input and state filenames with directories')
+        items = []
+        for name in directories:
+            directory = Path(rounds._text(name, 'directory'))
+            items.append(dict(id=name, **{k: str(directory / v) for k, v in files.items()}))
     if not isinstance(items, list) or not items:
         raise ValueError('cases must be a nonempty list')
     seen, cases = set(), {}
@@ -280,7 +291,30 @@ def _cases(path):
     return cases
 
 
-def batch(path):
+def compact_batch(cases):
+    """Factor identical fields only. Preserve exceptions and the budget of every case."""
+    result = dict(cases=cases)
+    rows = list(cases.values())
+    if len(rows) < 2 or any('budget' not in row for row in rows):
+        return result
+    common = {k: v for k, v in rows[0]['budget'].items() if all(r['budget'].get(k) == v for r in rows)}
+    if common:
+        result['budget_per_case'] = common
+        for row in rows:
+            row['budget'] = {k: v for k, v in row['budget'].items() if k not in common}
+    reviews = {}
+    for row in rows:
+        if row['action'] == 'review':
+            reviews.setdefault(row['reason'], []).append(row)
+    for reason, group in reviews.items():
+        if len(group) > 1 and len({r['next'] for r in group}) == 1:
+            result.setdefault('next_by_reason', {})[reason] = group[0]['next']
+            for row in group:
+                del row['next']
+    return result
+
+
+def batch(path, *, compact=False):
     # Independent cases share imported code only. Keep locks, evidence and
     # budgets local to each ledger, even when another input is invalid.
     results = {}
@@ -289,22 +323,25 @@ def batch(path):
             results[name] = run(plan, state, auto=True)
         except _INPUT_ERRORS as exc:
             results[name] = dict(status='invalid', reason=str(exc))
-    return dict(cases=results)
+    return compact_batch(results) if compact else dict(cases=results)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--input', type=Path)
-    inputs.add_argument('--batch', type=Path, help='v1 manifest of independent cases with id, input and state')
+    inputs.add_argument('--batch', type=Path, help='v1 manifest with independent cases or directories')
+    parser.add_argument('--compact', action='store_true', help='batch only: share identical budget fields and advice')
     parser.add_argument('--state', type=Path)
     parser.add_argument('--auto', action='store_true', help='route from the ledger with a compact decision')
     args = parser.parse_args(argv)
     if bool(args.input) != bool(args.state):
         parser.error('--state is required with --input and forbidden with --batch')
+    if args.compact and not args.batch:
+        parser.error('--compact requires --batch')
     try:
         if args.batch:
-            report = batch(args.batch)
+            report = batch(args.batch, compact=args.compact)
             failed = any(item.get('status') == 'invalid' for item in report['cases'].values())
         else:
             report = run(args.input, args.state, auto=args.auto)
