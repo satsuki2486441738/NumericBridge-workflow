@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tools.case_state import _focused_report
+from tools import repair_policy
 from tools.repair_loop import rank_prompt, repair
 from tools.workflow import run_workflow
 
@@ -106,12 +107,60 @@ checks = [dict(name='ratio', result=verdict)]
 exact = [] if ok and variant == 'coverage' else [dict(name='ids', result='pass')]
 if ok and variant == 'noise':
     verdict, checks[0]['result'], ok = 'noise_limited', 'noise_limited', False
+if ok and variant == 'gap':
+    verdict = checks[0]['result'] = 'gap'
+if variant == 'scale':
+    checks = [dict(name='gradient_cosine', report='m', kind='min', result='pass', accept=.9999, value=1),
+              dict(name='gradient_norm_ratio', report='m', kind='range', result=verdict, accept=[.999,1.001],
+                   value=1 if ok else 8)]
 doc = dict(kind='acceptance', schema_version=1, verdict=verdict, passed=ok, tested_identity=identity,
-           route={'pass':'deliver','fail':'diagnose','noise_limited':'stabilize'}[verdict],
-           failing=[] if ok else ['ratio'], checks=checks, exact=exact, unavailable=[],
+           route={'pass':'deliver','fail':'diagnose','noise_limited':'stabilize','gap':'optimize_optional'}[verdict],
+           failing=[] if ok else [checks[-1]['name']], checks=checks, exact=exact, unavailable=[],
+           execution_mode='stock' if variant == 'stale-mode' else sys.argv[7],
            criterion_sha256=('d' if ok and variant == 'criterion' else 'c')*64)
 Path(sys.argv[5]).write_text(json.dumps(doc))
 """
+
+
+class ScaleDecisionTests(unittest.TestCase):
+    def setUp(self):
+        self.ratio = dict(report='run-a', name='gradient_norm_ratio', value=4., result='fail',
+                          kind='range', accept=[.999, 1.001])
+        self.cosine = dict(report='run-a', name='gradient_cosine', value=.99999, result='pass',
+                           kind='min', accept=.9999)
+
+    def predict(self, *, mode='inverse', stock=2, values=None, extra=(), exact=()):
+        report = dict(checks=[self.ratio, self.cosine, *extra], exact=exact)
+        return repair_policy.gradient_hint(mode, report, stock, values or {'bad': 4, 'best': 8})
+
+    def test_uses_current_setting_and_ratio_orientation(self):
+        for mode, value in [('inverse', 8), ('proportional', .5)]:
+            guess = self.predict(mode=mode, values={'same': 2, 'target': value})
+            self.assertEqual(guess, {'candidate': 'target', 'predicted_ratio': 1.})
+        self.cosine['result'] = 'gap'
+        self.assertEqual(self.predict()['candidate'], 'best')
+
+    def test_refuses_ambiguous_or_unsupported_matches(self):
+        self.assertIsNone(self.predict(values={'a': 8, 'b': 8.001}))
+        self.assertIsNone(self.predict(values={'a': 1, 'b': 3}))
+        self.assertIsNone(self.predict(values={'a': 8, 'b': '8'}))
+        self.assertIsNone(self.predict(extra=[self.cosine]))
+        self.assertIsNone(self.predict(extra=[self.ratio]))
+        self.assertIsNone(self.predict(extra=[dict(name='objective_rel', result='fail')]))
+        self.assertIsNone(self.predict(exact=[dict(name='positions', result='fail')]))
+        for stock in (False, -2, 0, '2', float('inf'), 10**555):
+            self.assertIsNone(self.predict(stock=stock))
+
+    def test_requires_matching_direction_and_frozen_limits(self):
+        for field, bad in [('result', 'noise_limited'), ('result', 'fail'), ('report', 'run-b'),
+                           ('accept', None), ('value', False), ('value', .8)]:
+            saved = self.cosine[field]
+            self.cosine[field] = bad
+            self.assertIsNone(self.predict())
+            self.cosine[field] = saved
+        for value in (None, [], [1, 1.1, 2], [0, True], [1.1, 1.2], [0.9, 5]):
+            self.ratio['accept'] = value
+            self.assertIsNone(self.predict())
 
 
 class RepairLoopTests(unittest.TestCase):
@@ -134,8 +183,13 @@ class RepairLoopTests(unittest.TestCase):
 
         contract = dict(workload_sha256='a'*64, base_sha256='b'*64, criterion_sha256='c'*64)
         save('request', dict(original_contract=contract, defect_id='normalization'))
-        save('stock', dict(mode='stock', keep=True))
-        capture = stage('capture', [CAPTURE, 'stock', '{run}'], dict(identity='id.json', mode='mode'),
+        save('stock', dict(mode=1 if variant == 'scale' else 'stock', keep=True))
+        capture_code = CAPTURE
+        if variant == 'scale':
+            capture_code = CAPTURE.replace("mode == 'stock'", 'mode == 1').replace(
+                'write_text(mode)', 'write_text("fixed" if mode == 4 else str(mode))')
+            focus = FOCUS.replace("('local', 'fixed')", '(8, 4)')
+        capture = stage('capture', [capture_code, 'stock', '{run}'], dict(identity='id.json', mode='mode'),
                         inputs=['stock'])
         gate = stage('judge', [GATE, '--tested-identity', '{artifact:capture:identity}', '{artifact:capture:mode}',
                                variant, '{run}/out', '--execution-mode', 'stock'], dict(result='out'),
@@ -150,6 +204,8 @@ class RepairLoopTests(unittest.TestCase):
         choices = [dict(id=k, value=v, when='other' if k == 'unrelated' else 'ratio') for k, v in
                    [('old', 'stock'), ('unrelated', 'fixed'), ('bad', 'bad'), ('again', 'bad'),
                     ('partial', 'local'), ('good', 'fixed')]]
+        if variant == 'scale':
+            choices = [dict(id=f'd{v}', value=v, when='gradient_norm_ratio') for v in (2, 4, 8)]
         cfg = dict(schema_version=1, plan='plan', request='request', diagnosis='diagnosis', hypothesis='H1',
                    baseline_workspace='baseline', settings='stock', field='mode', choices=choices, order='rank',
                    capture='capture', budget_seconds=20, max_candidates=limit,
@@ -159,6 +215,198 @@ class RepairLoopTests(unittest.TestCase):
 
     def ledger(self, directory=None):
         return json.loads(((directory or self.search) / 'state.json').read_text())
+
+    def diagnosed(self, *, label='config_mismatch', limit=None, variant='default', root=None, choices=None):
+        path = self.prepare(variant=variant, root=root)
+        root = path.parent
+        module = import_module('skills.precision-repair.scripts.diagnosis_state')
+        old = json.loads((root / 'diagnosis').read_text())
+        source = old['inputs'][0]['path']
+        state = module.init(root / 'input.json', json.loads(Path(source).read_text()),
+                            inputs=old['inputs'], max_checks=limit)
+        module.add(state, 'changed normalization', 'compare the denominator')
+        if label:
+            module.record(state, 'H1', label, 'compared the original normalization', [source])
+        (root / 'diagnosis').write_text(json.dumps(state))
+        if choices is not None:
+            (root / 'rank').write_text(json.dumps(choices))
+        return path
+
+    def test_handoff_uses_real_gate_and_keeps_independent_verified_receipts(self):
+        cfg = self.diagnosed()
+        source = (self.root / 'diagnosis').read_bytes()
+        paused = repair(cfg, self.search, handoff=True, steps=1)
+        self.assertEqual((paused['status'], paused['action']), ('paused', 'resume'))
+        self.assertFalse((self.search / 'delivery-summary.json').exists())
+        result = repair(cfg, self.search, handoff=True)
+        self.assertEqual((result['status'], result['candidate'], result['verdict']), ('verified', 'good', 'pass'))
+        self.assertEqual(result['action'], 'audit')
+        self.assertNotIn('change_sha256', result)
+        self.assertNotIn(str(self.root), json.dumps(result))
+        evidence = json.loads((self.search / 'delivery-summary.json').read_text())
+        diag = json.loads((self.search / 'diagnosis.json').read_text())
+        self.assertEqual(len(diag['checks']), 2)
+        self.assertEqual(diag['checks'][-1]['label'], 'config_corrected')
+        self.assertEqual(evidence['original']['baseline']['verdict'], 'fail')
+        self.assertEqual(evidence['delivery']['candidate_id'], 'good')
+        self.assertEqual(evidence['delivery']['execution_mode'], 'patched')
+        candidate, = evidence['candidates']
+        self.assertEqual(candidate['original_workload']['evidence'], evidence['original']['evidence'])
+        self.assertNotIn(candidate['focused_report'], evidence['original']['evidence'])
+        self.assertEqual(candidate['change_sha256'], self.ledger()['stop']['change_sha256'])
+        self.assertEqual([r['outcome'] for r in self.ledger()['attempts']], ['focused_fail', 'fail', 'pass'])
+        self.assertEqual(source, (self.root / 'diagnosis').read_bytes())
+        saved = {p: p.read_bytes() for p in self.search.rglob('*') if p.is_file()}
+        self.assertEqual(result, repair(cfg, self.search, handoff=True))
+        self.assertEqual(saved, {p: p.read_bytes() for p in self.search.rglob('*') if p.is_file()})
+        for artifact in ('diagnosis.json', 'delivery-summary.json'):
+            path = self.search / artifact
+            path.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'evidence changed'):
+                repair(cfg, self.search, handoff=True)
+            path.write_bytes(saved[path])
+
+    def test_handoff_routes_before_spending_and_preserves_residual_hypotheses(self):
+        cfg = self.diagnosed(label=None)
+        path = self.root / 'diagnosis'
+        self.assertEqual(repair(cfg, self.search, handoff=True)['action'], 'check')
+        state = json.loads(path.read_bytes())
+        module = import_module('skills.precision-repair.scripts.diagnosis_state')
+        module.record(state, 'H1', 'local_source_candidate', 'difference', ['stock'])
+        path.write_text(json.dumps(state))
+        self.assertEqual(repair(cfg, self.search, handoff=True)['action'], 'refine')
+        module.record(state, 'H1', 'primary_cause_confirmed', 'confirmed', ['stock'])
+        module.add(state, 'residual', 'inspect other inputs')
+        path.write_text(json.dumps(state))
+        result = repair(cfg, self.search, handoff=True)
+        self.assertEqual((result['action'], result['hypothesis']), ('check', 'H2'))
+        module.record(state, 'H2', 'config_mismatch', 'unrelated setting', ['stock'])
+        path.write_text(json.dumps(state))
+        self.assertEqual(repair(cfg, self.search, handoff=True)['status'], 'needs_review')
+        self.assertFalse((self.search / 'state.json').exists())
+        self.assertFalse((self.search / 'runs').exists())
+
+    def test_handoff_requires_finding_and_original_trigger_and_rechecks_sources(self):
+        cfg = self.diagnosed(choices=['good'])
+        path = self.root / 'diagnosis'
+        state = json.loads(path.read_bytes())
+        state['checks'][0]['evidence'] = []
+        path.write_text(json.dumps(state))
+        self.assertEqual(repair(cfg, self.search, handoff=True)['status'], 'needs_review')
+        self.assertFalse((self.search / 'runs').exists())
+        state['checks'][0]['evidence'] = ['finding']
+        state['trigger']['verdict'] = 'noise_limited'
+        path.write_text(json.dumps(state))
+        (self.root / 'finding').write_text('observed')
+        with self.assertRaisesRegex(ValueError, 'trigger'):
+            repair(cfg, self.search, handoff=True)
+        state['trigger']['verdict'] = 'fail'
+        path.write_text(json.dumps(state))
+        self.assertEqual(repair(cfg, self.search, handoff=True)['status'], 'verified')
+        (self.root / 'finding').write_text('different content')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            repair(cfg, self.search, handoff=True)
+
+    def test_handoff_honors_diagnostic_limit_and_separate_repair_budget(self):
+        cfg = self.diagnosed(limit=1, label='primary_cause_confirmed', choices=['good'])
+        result = repair(cfg, self.search, handoff=True)
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(result['action'], 'review')
+        self.assertIn('limit', result['reason'])
+        self.assertTrue((self.search / 'delivery-summary.json').exists())
+        self.assertFalse((self.search / 'diagnosis.json').exists())
+        self.assertEqual(result, repair(cfg, self.search, handoff=True))
+
+    def test_handoff_does_not_publish_on_drift_or_reuse_incompatible_search(self):
+        cfg = self.diagnosed(variant='coverage', choices=['good'])
+        result = repair(cfg, self.search, handoff=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertFalse((self.search / 'diagnosis.json').exists())
+        self.assertFalse((self.search / 'delivery-summary.json').exists())
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            repair(cfg, self.search)
+
+    def test_handoff_never_overwrites_existing_files(self):
+        cfg = self.diagnosed(choices=['good'])
+        self.search.mkdir()
+        path = self.search / 'diagnosis.json'
+        path.write_text('original data')
+        with self.assertRaisesRegex(ValueError, 'exists'):
+            repair(cfg, self.search, handoff=True)
+        self.assertEqual(path.read_text(), 'original data')
+        self.assertFalse((self.search / 'runs').exists())
+
+    def test_handoff_records_one_explicit_mismatch_even_on_restart(self):
+        path = self.diagnosed(label=None, limit=2)
+        cfg = json.loads(path.read_bytes())
+        cfg['config_mismatch'] = dict(finding='stock has the wrong mode', evidence=['stock'])
+        path.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, 'handoff'):
+            repair(path, self.search)
+        self.assertEqual(repair(path, self.search, steps=1, handoff=True)['status'], 'paused')
+        saved = (self.search / 'finding.json').read_bytes()
+        before = json.loads(saved)
+        self.assertEqual([c['label'] for c in before['checks']], ['config_mismatch'])
+        self.assertEqual(repair(path, self.search, handoff=True)['status'], 'verified')
+        self.assertEqual(repair(path, self.search, handoff=True)['recorded'], 'C2')
+        self.assertEqual((self.search / 'finding.json').read_bytes(), saved)
+        final = json.loads((self.search / 'diagnosis.json').read_bytes())
+        self.assertEqual(final['checks'][:-1], before['checks'])
+        self.assertFalse(json.loads((self.root / 'diagnosis').read_bytes())['checks'])
+        (self.search / 'finding.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'evidence changed'):
+            repair(path, self.search, handoff=True)
+
+    def test_handoff_rejects_unsubstantiated_or_out_of_turn_mismatch(self):
+        path = self.diagnosed(label=None)
+        cfg = json.loads(path.read_bytes())
+        diag = json.loads((self.root / 'diagnosis').read_bytes())
+        for evidence in ([], [diag['inputs'][0]['path']], ['not-a-file']):
+            cfg['config_mismatch'] = dict(finding='confirmed', evidence=evidence)
+            path.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, 'evidence'):
+                repair(path, self.search, handoff=True)
+        cfg['config_mismatch']['evidence'] = ['stock']
+        path.write_text(json.dumps(dict(cfg, hypothesis='H2')))
+        self.assertEqual(repair(path, self.search, handoff=True)['hypothesis'], 'H1')
+        path.write_text(json.dumps(cfg))
+        (self.root / 'diagnosis').write_text(json.dumps(dict(diag, max_checks=0)))
+        self.assertEqual(repair(path, self.search, handoff=True)['action'], 'stop')
+        self.assertFalse((self.search / 'finding.json').exists())
+        self.assertFalse((self.search / 'runs').exists())
+
+    def test_rejected_scale_prediction_keeps_fallback_and_never_retries_same_choice(self):
+        path = self.diagnosed(variant='scale')
+        cfg = json.loads(path.read_bytes())
+        cfg.pop('order')
+        model = self.adapter("""print('["d4"]')""")
+        cfg['adaptive'] = dict(gradient_scale='inverse', model=model)
+        path.write_text(json.dumps(cfg))
+        first = repair(path, self.search, handoff=True, steps=1)
+        self.assertEqual(first['action'], 'resume')
+        self.assertFalse((self.search / 'decisions').exists())
+        self.assertFalse((self.search / 'delivery-summary.json').exists())
+        self.assertEqual(self.ledger()['decisions'][0]['strategy'], 'gradient_scale')
+        self.assertEqual(self.ledger()['attempts'][0]['outcome'], 'fail')
+        self.assertEqual(repair(path, self.search, handoff=True)['candidate'], 'd4')
+        state = self.ledger()
+        self.assertEqual([r['id'] for r in state['attempts']], ['d8', 'd4'])
+        self.assertEqual([d.get('adapter') for d in state['decisions']], [None, 'model'])
+        self.assertIn('"rejected":{"d8":"fail"}', (self.search / 'request-2').read_text())
+
+    def test_handoff_preserves_gap_and_rejects_stale_execution_mode(self):
+        for variant in ('gap', 'stale-mode'):
+            path = self.diagnosed(variant=variant, choices=['good'], root=self.root / variant)
+            search = path.parent / 'search'
+            result = repair(path, search, handoff=True)
+            if variant == 'gap':
+                self.assertEqual(result['verdict'], 'gap')
+                summary = json.loads((search / 'delivery-summary.json').read_bytes())
+                self.assertEqual(summary['original']['verdict'], 'gap')
+                self.assertEqual(summary['candidates'][0]['original_workload']['verdict'], 'gap')
+            else:
+                self.assertEqual(result['status'], 'blocked')
+                self.assertFalse((search / 'delivery-summary.json').exists())
 
     def adaptive(self, *, model=None, cpu=None, only=None, limit=3, root=None, variant='default'):
         path = self.prepare(limit=limit, root=root, variant=variant)
@@ -359,7 +607,8 @@ print('["good"]' if '"bad":"focused_fail"' in text else '["bad"]')
     def test_invalid_policy_and_static_conflict_fail_before_running(self):
         cfg = self.prepare()
         spec = json.loads(cfg.read_text())
-        for changes in [dict(adaptive={}), dict(adaptive={'model': self.adapter('pass', max_calls=True)}),
+        for changes in [dict(adaptive={}), dict(adaptive={'gradient_scale': 'guess'}),
+                        dict(adaptive={'model': self.adapter('pass', max_calls=True)}),
                         dict(adaptive={'model': self.adapter('pass', estimate_seconds=10)}),
                         dict(adaptive={'replay': self.adapter('pass', kind='replay', argv=['exit'])})]:
             cfg.write_text(json.dumps(dict(spec, **changes)))

@@ -70,7 +70,7 @@ In this checkout, [Agent continuation](skills/precision-compare/references/autom
 
 [Offline diagnosis](skills/precision-repair/references/offline-replay.md) chooses a read-only summary, a single replay or an upstream sequence from the current evidence. It pauses at candidates, unreliable controls and budget limits. [Independent cases](skills/precision-repair/references/replay-batch.md) can share one process with separate progress and budgets.
 
-[Bounded repair](skills/precision-compare/references/repair-loop.md) tests approved settings against the original workload. Optional [adaptive ranking](skills/precision-compare/references/repair-loop.md#adaptive-ranking) uses prior evidence, measured verification time and remaining budgets to decide when to run CPU replay or request candidate IDs from an authorized client.
+[Bounded repair](skills/precision-compare/references/repair-loop.md) tests approved settings. The [handoff command](skills/precision-compare/references/repair-handoff.md) records a checked mismatch, verifies the exact change on the original workload and prepares evidence for review. [Optional ranking](skills/precision-compare/references/repair-ranking.md) can use prior results, a declared gradient scaling law, CPU replay or an authorized client within budget.
 
 [Two-side automation](skills/precision-compare/references/automation.md) covers validated plans, bounded remote resume, native vLLM preflight on Ascend 910C and B200, and explicitly granted minimal inference evidence exchange. For a completed legacy case held at catalog validation, [recover its official preview](community/numeric-workflow-integration.md#recover-a-legacy-checkpoint) without reevaluating or submitting it.
 

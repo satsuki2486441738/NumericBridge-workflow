@@ -1,9 +1,9 @@
 """Try preauthorized single-setting repairs after diagnosis (POSIX, standard library).
-Call: repair(config_path, workspace, *, prefer=None, steps=None)
+Call: repair(config_path, workspace, *, prefer=None, steps=None, handoff=False)
 Input: Trusted case config, existing failed workflow, request and diagnosis.
 Output: Compact status and a durable ledger of focused and original-workload evidence.
 Requires: Local plan, pinned input identities, task-owned focused check and acceptance.
-CLI: python -B -m tools.repair_loop --config repair.json --workspace SEARCH [--prefer PRIOR] [--steps N]
+CLI: python -B -m tools.repair_loop --config repair.json --workspace SEARCH [--handoff] [--prefer PRIOR] [--steps N]
 """
 import argparse
 from copy import deepcopy
@@ -157,9 +157,10 @@ def _prior(directory, context, choices):
 
 
 class _Case:
-    def __init__(self, path, cfg, baseline, *, proposing=False):
+    def __init__(self, path, cfg, baseline, *, proposing=False, handoff=False):
         self.cfg = cfg
         _require(type(cfg['schema_version']) is int and cfg['schema_version'] == 1, 'expected repair schema v1')
+        _require(handoff or 'config_mismatch' not in cfg, 'config_mismatch requires --handoff')
         self.plan = path.parent / cfg['plan']
         self.spec, self.root, stages = _plan(self.plan)
         self.gate = stages[-1]
@@ -201,14 +202,21 @@ class _Case:
         _require(diag.get('kind') == 'diagnosis' and type(diag.get('schema_version')) is int
                  and diag['schema_version'] == 1
                  and any(i == dict(role='acceptance', path=str(self.original_path), sha256=_hash(self.original_path))
-                         for i in diag['inputs'])
-                 and any(h['id'] == hypothesis and
+                         for i in diag['inputs']), 'need a supported diagnosis for this exact failed run')
+        self.handoff = None
+        if handoff:
+            from .repair_handoff import Handoff
+            self.handoff = Handoff(diag, cfg, request, original, self.root, self.original_path)
+        else:
+            _require(any(h['id'] == hypothesis and
                          ((h['label'] == 'config_mismatch' and h['status'] in ('supported', 'confirmed'))
                           or (h['label'] == 'primary_cause_confirmed' and h['status'] == 'confirmed'))
                          for h in diag['hypotheses']), 'need a supported diagnosis for this exact failed run')
         failures = sorted({r['name'] for r in self.failed})
         _require(failures, 'no decisive failed check')
         self.files = [path, self.plan, req, self.settings, diagnosis, self.original_path, baseline / 'state.json']
+        if self.handoff:
+            self.files = list(dict.fromkeys(self.files + self.handoff.files))
         self.policy = cfg.get('adaptive', {})
         if 'adaptive' in cfg:
             _require('order' not in cfg and 'replay' not in cfg, 'choose adaptive or static ordering')
@@ -218,6 +226,11 @@ class _Case:
             self.files.append(self.root / cfg['order'])
             order = load_json(self.files[-1])
         self.choices = _choices(cfg, self.stock, failures, order)
+        self.hint = None
+        if 'gradient_scale' in self.policy:
+            field = cfg['field']
+            values = {name: obj[field] for name, obj in self.choices.items()}
+            self.hint = repair_policy.gradient_hint(self.policy['gradient_scale'], original, self.stock[field], values)
         if 'replay' in cfg:
             replay = cfg['replay']
             self.files.append(self.root / replay['path'])
@@ -262,6 +275,8 @@ class _Case:
         identity.pop('root')
         adapters = {}
         for kind, adapter in self.policy.items():
+            if kind == 'gradient_scale':
+                continue
             # Identical executable and environment are already bound by focus.
             if adapter['argv'][0] == focus['argv'][0] and adapter.get('env_keys', []) == focus['env_keys']:
                 signature = {p: fingerprint(self.root / p) for p in adapter['inputs']}
@@ -323,7 +338,8 @@ def _decision(case, state, native, remaining):
     last = state['attempts'][-1]['after'] if state['attempts'] else state['before']
     focus = load_json(Path(last) / 'command.json')['wall_seconds']
     return repair_policy.decide(case.policy, state, trials=case.cfg['max_candidates'] - len(state['attempts']),
-                                seconds=remaining(), focus=focus, native=native_cost, native_left=native_left)
+                                seconds=remaining(), focus=focus, native=native_cost, native_left=native_left,
+                                hint=case.hint)
 
 
 def _dispatch(case, workspace, state, remaining, checkpoint):
@@ -339,6 +355,8 @@ def _dispatch(case, workspace, state, remaining, checkpoint):
     state['ranked_until'] = len(order)
     if row.get('reconsider'):
         state['ranked_until'] = tried + 1
+    if row['strategy'] == 'gradient_scale':
+        order.insert(tried, order.pop(order.index(row['candidate'], tried)))
     if 'adapter' not in row:
         return
     kind = row['adapter']
@@ -412,6 +430,8 @@ def _search(case, workspace, prefer, steps, started):
         if state.get('pending'):
             return dict(status='blocked', reason='reconcile interrupted ' + state['pending'],
                         attempts=len(state['attempts']))
+        if case.handoff:
+            case.handoff.prepare(workspace, state['files'], fresh=False)
         if state.get('stop', {}).get('status') != 'paused':
             if state['stop']['status'] == 'verified':
                 last = state['attempts'][-1]
@@ -435,6 +455,8 @@ def _search(case, workspace, prefer, steps, started):
                      preferred=hit, attempts=[], files={}, spent=0, baseline=str(case.original_path))
         if 'adaptive' in cfg:
             state.update(decisions=[], ranked_until=0)
+        if case.handoff:
+            case.handoff.prepare(workspace, state['files'], fresh=True)
         # Preserve cumulative native spend and reuse intact, unaffected branches.
         # All new runs go to a private workspace. No writes to the original ledger.
         native.mkdir()
@@ -453,6 +475,8 @@ def _search(case, workspace, prefer, steps, started):
         return cfg['budget_seconds'] - previous - (time.monotonic() - start)
 
     def stop(status, reason, **result):
+        if status == 'verified' and case.handoff:
+            result['handoff'] = case.handoff.publish(workspace, case.original_path, result, files)
         state['stop'] = dict(status=status, reason=reason, attempts=len(attempts),
                              preferred=state['preferred'], **result)
         checkpoint()
@@ -546,7 +570,7 @@ def rank_prompt(config_path):
         return repair_policy.prompt(case.evidence(case.choices), len(case.choices))
 
 
-def repair(config_path, workspace, *, prefer=None, steps=None):
+def repair(config_path, workspace, *, prefer=None, steps=None, handoff=False):
     """Run or resume an authorized search. A step limit only pauses between trials."""
     started = time.monotonic()
     path = Path(config_path).resolve()
@@ -557,7 +581,14 @@ def repair(config_path, workspace, *, prefer=None, steps=None):
     _require(steps is None or (type(steps) is int and steps > 0), 'steps must be a positive integer')
     workspace.mkdir(parents=True, exist_ok=True)
     with workspace_lock(baseline), workspace_lock(workspace):
-        return _search(_Case(path, cfg, baseline), workspace, prefer, steps, started)
+        case = _Case(path, cfg, baseline, handoff=handoff)
+        if handoff:
+            from .repair_handoff import compact
+            if case.handoff.review:
+                _require(not (workspace / 'state.json').exists(), 'repair inputs changed; reconcile existing search')
+                return case.handoff.review
+        result = _search(case, workspace, prefer, steps, started)
+        return compact(result) if handoff else result
 
 
 def main(argv=None):
@@ -568,12 +599,15 @@ def main(argv=None):
     mode.add_argument('--prompt', action='store_true', help='print optional ranking prompt without executing')
     parser.add_argument('--prefer', help='earlier verified search workspace, for ordering only')
     parser.add_argument('--steps', type=int)
+    parser.add_argument('--handoff', action='store_true',
+                        help='follow diagnosis and prepare verified evidence for review')
     args = parser.parse_args(argv)
     try:
         if args.prompt:
+            _require(not args.handoff, '--handoff requires a workspace')
             print(rank_prompt(args.config))
             return 0
-        result = repair(args.config, args.workspace, prefer=args.prefer, steps=args.steps)
+        result = repair(args.config, args.workspace, prefer=args.prefer, steps=args.steps, handoff=args.handoff)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc))))
         return 2

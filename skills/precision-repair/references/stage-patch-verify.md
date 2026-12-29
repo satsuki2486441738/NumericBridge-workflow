@@ -24,7 +24,7 @@ Tools: [intervention effects](../scripts/replay.py),
 </repair>
 ```
 
-For one authorized local configuration field, [bounded repair](../../precision-compare/references/repair-loop.md) can reuse the stock regression, test choices and recheck the original workload. Keep both receipts for the final change.
+For one authorized local setting, [prepare a config](../../precision-compare/references/repair-loop.md) or [run an existing one](../../precision-compare/references/repair-handoff.md) to generate both receipts and the candidate entry.
 
 ## Focused-verification record
 

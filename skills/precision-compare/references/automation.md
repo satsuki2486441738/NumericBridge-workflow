@@ -80,7 +80,7 @@ For a verified nonpassing acceptance, resolve `action.acceptance_in_run` against
 
 Keep client arguments, working files and receipts private. The controller records the decision in `state.json` (stage, attempt, evidence digest, retry reservations and stop reason). Check the full report for simultaneous blockers. Only reuse the original config and plan bytes when resuming. The engine participates in stage identities, so an upgrade can invalidate cached work.
 
-For localized single-setting repairs with a finite set of authorized choices, use [bounded configuration repair](repair-loop.md) on the failed native workspace. This can run with zero model calls.
+For one localized, authorized setting, [prepare a repair config](repair-loop.md) or [run it](repair-handoff.md) on the failed native workspace. Use the original grant. Both verification stages can run without a model.
 
 ## Native vLLM worker
 

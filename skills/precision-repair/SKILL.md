@@ -32,7 +32,7 @@ Write [handoff.json](../operator-optimize/references/handoff.md) under `result/o
 
 ## Patch and verify
 
-[Verify the smallest fix](references/stage-patch-verify.md) with paired `focused-verification` evidence, original-workload acceptance and upstream eligibility checks.
+For one approved local setting and a prepared plan, [hand off to bounded repair](../precision-compare/references/repair-handoff.md) and review the verified evidence. For other changes, [verify the smallest fix](references/stage-patch-verify.md) with paired `focused-verification` evidence, original-workload acceptance and upstream eligibility checks.
 
 ## Declare contribution decisions
 
