@@ -21,7 +21,7 @@ Fill in what you want to evaluate or fix and leave optional fields blank. The se
 </constraints>
 <execution_rules>
 1. 标准 A/B 任务按原工作负载与固定验收档位（nb-default-v1 / nb-diffusion-v1）执行，验收通过后才结案；独立测量或诊断请明确说明范围。
-2. 优先用 tools/bootstrap_case.py 一键建案并查标准配方，开跑前用 tools/check_env_parity.py 核对双端库版本，长日志通过 tools/summarize_log.py 落盘摘要。
+2. 用 tools.bootstrap_case --summary 建案并查配方，开跑前确认双端环境核对通过，长日志用 tools.summarize_log 落盘摘要。
 3. 跨轮保存检查点与下一步；若受阻，说明阻塞点与最小恢复条件。
 </execution_rules>
 </numericbridge_request>
@@ -46,7 +46,7 @@ Community sharing (optional): [local delivery by default; write "prepare a redac
 </constraints>
 <execution_rules>
 1. Standard A/B tasks run on the original workload against the fixed profile (nb-default-v1 / nb-diffusion-v1) until acceptance passes; state scope explicitly for standalone measurement or diagnosis.
-2. Prefer tools/bootstrap_case.py for 1-shot case setup and recipe lookup, run tools/check_env_parity.py before capture, and condense verbose logs with tools/summarize_log.py.
+2. Use tools.bootstrap_case --summary for setup and recipes. Require current passing parity before capture. Summarize long logs with tools.summarize_log.
 3. Save checkpoints and next actions between turns; if blocked, report the exact blocker and smallest resume condition.
 </execution_rules>
 </numericbridge_request>

@@ -8,7 +8,7 @@ Requires: Standard library only.
 CLI: python tools/recipe_lookup.py --hardware "CPU" --task inference --framework vLLM
 """
 
-__all__ = ['lookup_recipe', 'hardware_family']
+__all__ = ['lookup_recipe', 'lookup_pair', 'hardware_family', 'framework_key']
 import argparse
 import json
 from pathlib import Path
@@ -28,7 +28,19 @@ _HW_RULES = (
 
 
 def _norm(value):
-    return str(value or '').strip().lower().replace(' ', '-')
+    return str(value or '').strip().lower().replace(' ', '-').replace('_', '-')
+
+
+def framework_key(framework, family):
+    """Recognize named CPU backends and device qualifiers only on CPU."""
+    key = _norm(framework)
+    if family == 'cpu':
+        key = {'pytorch-eager-cpu': 'pytorch', 'pytorch-transformers-eager-cpu': 'transformers',
+               'diffusers-eager-cpu': 'diffusers'}.get(key, key)
+        for suffix in ('-cpu', '-(cpu)'):
+            if key.endswith(suffix) and key[:-len(suffix)] in ('torch', 'pytorch', 'transformers', 'diffusers', 'trl'):
+                return key[:-len(suffix)]
+    return key
 
 
 def hardware_family(hardware):
@@ -44,35 +56,53 @@ def _load_index(recipes_dir=RECIPES_DIR):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def lookup_recipe(*, hardware, task, framework, recipes_dir=RECIPES_DIR):
+def _lookup(index, recipes_dir, hardware, task, framework, profile):
     if task not in ('inference', 'sft', 'rl', 'diffusion', 'diffusion-train'):
         raise ValueError('task must be inference|sft|rl|diffusion|diffusion-train')
     query_task = 'inference' if task == 'diffusion' else ('sft' if task == 'diffusion-train' else task)
+    implied = {'diffusion': 'nb-diffusion-v1', 'diffusion-train': 'nb-diffusion-train-v1'}.get(task)
+    if implied and profile and profile != implied:
+        raise ValueError('profile conflicts with the requested diffusion task')
+    profile = implied or profile
     hw_fam = hardware_family(hardware)
-    fw_key = _norm(framework)
-    doc = _load_index(recipes_dir)
+    fw_key = framework_key(framework, hw_fam)
     exact, fallback = [], []
-    for recipe in doc.get('recipes', []):
-        task_ok = query_task in recipe.get('tasks', [])
-        hw_ok = hw_fam in recipe.get('hardware_families', [])
-        fw_ok = fw_key in {_norm(x) for x in recipe.get('frameworks', [])}
-        entry = dict(recipe, doc_path=str((Path(recipes_dir) / recipe['doc']).resolve()))
-        if task == 'diffusion' and recipe.get('profile') != 'nb-diffusion-v1':
+    for recipe in index['recipes']:
+        if query_task not in recipe['tasks'] or (profile and recipe.get('profile') != profile):
             continue
-        if task == 'diffusion-train' and recipe.get('profile') != 'nb-diffusion-train-v1':
-            continue
-        if task_ok and hw_ok and fw_ok:
-            exact.append(entry)
-        elif task_ok and (fw_ok or hw_ok):
-            fallback.append(entry)
+        hw_ok = hw_fam in recipe['hardware_families']
+        fw_ok = any(fw_key == _norm(name) for name in recipe['frameworks'])
+        if hw_ok and fw_ok:
+            exact.append(recipe)
+        elif not exact and len(fallback) < 3 and (hw_ok or fw_ok):
+            fallback.append(recipe)
+
+    def entry(recipe):
+        return dict(recipe, doc_path=str((Path(recipes_dir) / recipe['doc']).resolve()))
+
+    query = dict(hardware=hardware, hardware_family=hw_fam, task=task, framework=framework)
+    if profile:
+        query['profile'] = profile
     return dict(
         kind='recipe-lookup',
         schema_version=1,
-        query=dict(hardware=hardware, hardware_family=hw_fam, task=task, framework=framework),
+        query=query,
         matched=bool(exact),
-        recipes=exact,
-        fallback_recipes=[] if exact else fallback[:3],
+        recipes=[entry(r) for r in exact],
+        fallback_recipes=[] if exact else [entry(r) for r in fallback],
     )
+
+
+def lookup_recipe(*, hardware, task, framework, profile=None, recipes_dir=RECIPES_DIR):
+    """Allow cross-profile discovery only when a caller has not selected a profile."""
+    return _lookup(_load_index(recipes_dir), recipes_dir, hardware, task, framework, profile)
+
+
+def lookup_pair(*, hardware, frameworks, task, profile, recipes_dir=RECIPES_DIR):
+    """Resolve A and B from one index snapshot without caching mutable files across cases."""
+    index = _load_index(recipes_dir)
+    return {side: _lookup(index, recipes_dir, hardware[side], task, frameworks[side], profile)
+            for side in ('side_a', 'side_b')}
 
 
 def main(argv=None):
@@ -81,10 +111,11 @@ def main(argv=None):
     parser.add_argument('--hardware', required=True)
     parser.add_argument('--task', required=True, choices=('inference', 'sft', 'rl', 'diffusion', 'diffusion-train'))
     parser.add_argument('--framework', required=True)
+    parser.add_argument('--profile', choices=('nb-default-v1', 'nb-diffusion-v1', 'nb-diffusion-train-v1'))
     parser.add_argument('--output', help='write full recipe lookup JSON to this new path and print a compact summary')
     args = parser.parse_args(argv)
     try:
-        result = lookup_recipe(hardware=args.hardware, task=args.task, framework=args.framework)
+        result = lookup_recipe(hardware=args.hardware, task=args.task, framework=args.framework, profile=args.profile)
         if args.output:
             with Path(args.output).open('x', encoding='utf-8') as stream:
                 json.dump(result, stream, indent=2, ensure_ascii=False)

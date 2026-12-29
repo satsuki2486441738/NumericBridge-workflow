@@ -25,7 +25,7 @@ python -B -m scripts smoke-install
 | `smoke-install` | Requires NumPy + Torch; exports skills and runs a CPU gradient/repair smoke test (no downloads or accelerator). |
 | Additional CLI commands | `collect-differences`, `prepare-public`, `export-paper`, `rsi-snapshot`, `validate-immutability` (see module docstrings; [history-integration.md](../docs/history-integration.md) defines planning vs. publication). Note: legacy `validate-history` and `validate-differences` hardcode `community/site/` (no `--site` flag) and fail on this catalog-free checkout; use `community.records validate --site "$SITE"` instead. |
 | Direct-invocation scripts | `python -B -m scripts.workflow_release` (release ZIP + SHA-256), `python -B -m scripts.site_bundle` (static site preview bundle), `python -B -m scripts.skills_release` (legacy skill release helper). |
-| Public CI unit suites | 13 tracked `unittest` modules (`scripts/test_*.py`) plus 10 in `community/test_*.py`, run automatically by `.github/workflows/ci.yml`. |
+| Public CI unit suites | Tracked `unittest` modules (`scripts/test_*.py`) plus 10 in `community/test_*.py`, run automatically by `.github/workflows/ci.yml`. |
 
 **Execution invariants**: Paths resolve against the checkout root regardless of cwd. Network/external access happens **only** on explicit collector/refresh invocations (never during import or validation). Exporters keep no-overwrite and privacy bounds and never upgrade partial evidence to numerical acceptance.
 
@@ -37,6 +37,18 @@ At equal numerical acceptance and required coverage, a workflow revision must sh
 - **Time**: Workflow start to accepted handoff (setup, tools, retries); report scheduler queue time separately.
 - **Tokens**: Sum reported input + output across all agent calls (including tool outputs and retries) with provider breakdown; never double-count cached/reasoning subtotals or treat missing usage as zero.
 - If neither metric improves reliably (repeat noisy runs if needed), report efficiency as unproven.
+
+### Compare case setup
+
+Run [benchmark_bootstrap.py](benchmark_bootstrap.py) with three clean checkouts, Python 3.12 and cached `o200k_base` from `tiktoken`.
+
+```sh
+python -B scripts/benchmark_bootstrap.py --baseline /path/to/original --previous /path/to/previous --candidate . --trials 10 --output /path/to/new.json
+```
+
+Each block rotates the revision and interface order within each synthetic case. Setup covers five cases. Four more have pre-existing environment bundles, including negative controls. Compare the candidate's full and summary outputs, then the merged check against separate commands. Report counts for normalized stdout and command text separately. Timings include process startup and file writes. They exclude receipt collection, models, workloads and Agent deliberation.
+
+The fixture verifies common request fields, stage definitions, acceptance arguments, paired parity outcomes and the original required checks. It records the earlier run-binding and repeat-cache differences separately. Candidate training cases also check for inappropriate inference adapters and missing RL invariants. These comparisons measure preparation only.
 
 ### Reproduce the CPU microbenchmark
 

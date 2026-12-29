@@ -72,10 +72,7 @@ import math
 from pathlib import Path
 import sys
 
-from tools.community_search import validate_search_receipt as _validate_search_receipt
 from tools.contribution_contract import COMMIT as _COMMIT, DIGEST as _DIGEST, SLUG as _SLUG, intake_mode
-from tools.environment_receipt import validate_receipt as _validate_env_receipt
-from tools.operator_optimization import check as _check_operator_opt
 
 STATUSES = ('in_progress', 'needs_human', 'done', 'partial')
 STAGES = ('request', 'community_lookup', 'environment', 'comparison', 'diagnosis', 'repair',
@@ -386,7 +383,8 @@ def _operator_optimization_report(delivery, problems, *, case_dir):
     except (OSError, ValueError) as exc:
         problems.append(f'{path}: cannot read operator_optimization payload: {exc}')
         return
-    checked = _check_operator_opt(payload)
+    from tools.operator_optimization import check
+    checked = check(payload)
     if checked.get('status') != 'ok':
         problems.append(f"{path}: invalid operator_optimization payload: {'; '.join(checked.get('problems', []))}")
 
@@ -445,8 +443,9 @@ def _community_lookup(state, request, problems, *, case_dir):
     if case_dir is not None:
         saved = _local_file(case_dir, ref, 'community_lookup.receipt', problems)
         if saved is not None:
+            from tools.community_search import validate_search_receipt
             try:
-                _validate_search_receipt(json.loads(saved.read_text(encoding='utf-8')))
+                validate_search_receipt(json.loads(saved.read_text(encoding='utf-8')))
             except (OSError, ValueError) as exc:
                 problems.append(f'community_lookup.receipt invalid: {exc}')
 
@@ -465,8 +464,9 @@ def _environment_receipts(state, problems, *, case_dir):
         if case_dir is not None:
             saved = _local_file(case_dir, ref, f'environment_receipts.{side}', problems)
             if saved is not None:
+                from tools.environment_receipt import validate_receipt
                 try:
-                    _validate_env_receipt(json.loads(saved.read_text(encoding='utf-8')))
+                    validate_receipt(json.loads(saved.read_text(encoding='utf-8')))
                 except (OSError, ValueError) as exc:
                     problems.append(f'environment_receipts.{side} invalid: {exc}')
 

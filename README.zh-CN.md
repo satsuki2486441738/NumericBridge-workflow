@@ -62,7 +62,7 @@ python -B "$workflow/precision-compare/examples/compare_gradients.py"
 任务配方与判定档位：[推理](skills/precision-compare/references/inference.md) · [SFT](skills/precision-compare/references/sft.md) · [RL](skills/precision-compare/references/rl.md) · [扩散 / 视频生成](skills/precision-compare/references/diffusion.md)（[`nb-diffusion-v1`](skills/precision-compare/references/acceptance.md)，内置纯 NumPy `compare_media.py` SSIM / PSNR / 时序一致性比对）。
 
 `v0.3.1` 提效与扩展工具：
-- **建案与对齐**：一站式案例初始化（`tools/bootstrap_case.py`）、运行前环境一致性门禁（`tools/check_env_parity.py`）与全链路 CPU 参考协议（`tools/cpu_reference.py`）。
+- **建案与对齐**：[建案](skills/numericbridge/references/stage-setup-compare.md)时按侧选择配方、规划 CPU 精度，可同时核对两侧环境回执。Agent 可用 `tools.bootstrap_case --summary` 获取简短结果。
 - **采集与优化**：`算力 × 任务 × 框架` 标准采集配方与内置适配器（`tools/recipe_lookup.py` + `skills/precision-compare/scripts/adapters/`）、原生扩散张量对比与分诊（`compare_tensors.py` / `triage.py`）以及可选 `cannbot` 算子优化接口（`skills/operator-optimize/scripts/cannbot_handoff.py`）。
 - **低 Token 上下文**：分层阶段手册（`stage-*.md`）、轻量语义 XML 红线边界与日志摘要（`tools/summarize_log.py`）。
 

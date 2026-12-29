@@ -29,6 +29,7 @@ ACCELERATOR_ONLY_FRAMEWORKS = frozenset({
     'vllm', 'vllm-ascend', 'vllm_ascend', 'sglang', 'tensorrt-llm', 'trt-llm',
     'mindie', 'mindie-llm', 'lmdeploy', 'mindspeed', 'mindspeed-llm',
     'flashinfer', 'megatron', 'megatron-lm', 'slime', 'verl', 'openrlhf',
+    'mindspeed-rl', 'nemo-rl', 'areal', 'roll',
     'sglang-diffusion', 'vllm-omni', 'xdit', 'mindie-sd', 'mindspeed-mm',
 })
 NATIVE_CPU_FRAMEWORKS = frozenset({
@@ -46,7 +47,7 @@ _HOST_SAFETY_FRACTION = 0.75
 
 
 def _norm(value):
-    return str(value or '').strip().lower().replace(' ', '-')
+    return str(value or '').strip().lower().replace(' ', '-').replace('_', '-')
 
 
 def detect_host_ram_bytes():
@@ -77,6 +78,8 @@ def detect_host_ram_bytes():
 
 
 def _estimate_params(param_count, checkpoint_bytes):
+    if param_count is not None and checkpoint_bytes is not None:
+        raise ValueError('supply either param_count or checkpoint_bytes')
     if param_count is not None:
         if type(param_count) is not int or param_count <= 0:
             raise ValueError('param_count must be a positive integer')
@@ -89,8 +92,15 @@ def _estimate_params(param_count, checkpoint_bytes):
     return None
 
 
-def _choose_backend(framework, profile):
+def _choose_backend(framework, profile, task):
     key = _norm(framework)
+    if task == 'rl':
+        return dict(
+            backend='pytorch-eager-cpu',
+            same_framework_on_cpu=key in ('torch', 'pytorch'),
+            avoid_cpu_port=key not in ('torch', 'pytorch', 'transformers', 'trl'),
+            reason='Replay fixed trajectories with eager PyTorch autograd. Check the trainer update on the native side.',
+        )
     is_diffusion = profile in ('nb-diffusion-v1', 'nb-diffusion-train-v1') or key in DIFFUSION_FRAMEWORKS
     if key in ACCELERATOR_ONLY_FRAMEWORKS:
         backend = 'diffusers-eager-cpu' if is_diffusion else 'pytorch-transformers-eager-cpu'
@@ -122,7 +132,7 @@ def _choose_backend(framework, profile):
 
 def plan_cpu_reference(*, framework=None, task='inference', param_count=None,
                        checkpoint_bytes=None, host_ram_bytes=None,
-                       requested_dtype='auto', profile='nb-default-v1', threads=None):
+                       requested_dtype='auto', profile='nb-default-v1', threads=None, reference_framework=None):
     if task == 'diffusion':
         task, profile = 'inference', 'nb-diffusion-v1'
     elif task == 'diffusion-train':
@@ -176,7 +186,9 @@ def plan_cpu_reference(*, framework=None, task='inference', param_count=None,
                             f'({budget_bytes / (1024 ** 3):.1f} GiB); run a bounded isolated-layer '
                             'or shortened-step CPU reference and record the narrowed scope.')
 
-    backend_info = _choose_backend(framework, profile)
+    backend_info = _choose_backend(reference_framework or framework, profile, task)
+    if reference_framework and _norm(reference_framework) != _norm(framework):
+        backend_info['same_framework_on_cpu'] = False
     cpu_count = os.cpu_count() or 4
     n_threads = threads if threads is not None else min(16, max(1, cpu_count // 2))
     if type(n_threads) is not int or n_threads <= 0:
@@ -202,6 +214,11 @@ def plan_cpu_reference(*, framework=None, task='inference', param_count=None,
         alignment += [
             'Freeze batch order, masks, initial weights, and optimizer state; disable dropout on both sides.',
         ]
+        if task == 'rl':
+            alignment += [
+                'Replay fixed trajectories with paired action positions, masks, valid counts and rewards.',
+                'Track injected inputs and policy versions. Keep CPU recomputation separate from native update evidence.',
+            ]
 
     return dict(
         kind='cpu-reference-plan',
@@ -213,6 +230,7 @@ def plan_cpu_reference(*, framework=None, task='inference', param_count=None,
         scope_mode=scope_mode,
         dtype_reason=dtype_reason,
         target_framework=framework,
+        reference_framework=reference_framework,
         backend=backend_info['backend'],
         same_framework_on_cpu=backend_info['same_framework_on_cpu'],
         avoid_cpu_port=backend_info['avoid_cpu_port'],

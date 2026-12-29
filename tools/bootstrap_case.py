@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """One-shot case bootstrapper: creates request.json, case-state.json, plan.json, contracts, and recipe lookup (stdlib).
 Call: bootstrap_case(case_dir, model=..., framework=..., task='inference', sides=..., ...)
-Input: Core task parameters (model, framework, task, sides, dtype, mode, profile, optional model_source/limits/custom).
-Output: Initialized case directory with validated case-state.json, plan.json, recipe-lookup.json, optional cpu-reference-plan.json, and standard contracts/.
-Requires: Standard library only; never launches remote jobs or modifies existing files unless clean.
+Input: Task, sides and optional side B stack, CPU budget, or paired parity bundles.
+Output: Case files and routing JSON. Use --summary for compact stdout. Capture still requires binding.
+Requires: Standard library only; no workload launches or overwrites.
+Exit: 0 template created, 1 template created with parity mismatches, 2 invalid input or I/O error.
 
 CLI:
   python tools/bootstrap_case.py --case-dir ./my-case --model Qwen/Qwen3-0.6B --framework vLLM \
@@ -25,17 +26,109 @@ if str(ROOT) not in sys.path:
 
 from tools.case_state import template as state_template, validate as validate_state
 from tools.cpu_reference import plan_cpu_reference
-from tools.recipe_lookup import COMPARE_DIR, lookup_recipe
+from tools.recipe_lookup import COMPARE_DIR, framework_key, hardware_family, lookup_pair
 from tools.workflow import init_plan, unbound_stages
 
 _ADAPTER_DIR = COMPARE_DIR / 'scripts' / 'adapters'
 
 
-def _write_new_json(path, doc):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('x', encoding='utf-8') as stream:
-        json.dump(doc, stream, indent=2, ensure_ascii=False, allow_nan=False)
-        stream.write('\n')
+def _save_case(root, documents):
+    """Check the entire write set before creating new files, including in existing workspaces."""
+    folders = [root / name for name in ('inputs', 'contracts', 'environments', 'result')]
+    for folder in folders:
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise FileExistsError(f'expected a case directory at {folder}')
+    for name in documents:
+        target = root / name
+        if target.is_symlink() or target.exists():
+            raise FileExistsError(f'case file already exists: {target}')
+    created = []
+    try:
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
+        for name, doc in documents.items():
+            target = root / name
+            with target.open('x', encoding='utf-8') as stream:
+                created.append(target)
+                json.dump(doc, stream, indent=2, ensure_ascii=False, allow_nan=False)
+                stream.write('\n')
+    except BaseException:
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _cpu_plan(mode, sides, cpu_dtype, hardware_b, **kwargs):
+    if mode == 'paired':
+        return None
+    if hardware_b and hardware_family(hardware_b) != 'cpu':
+        raise ValueError('CPU reference requires CPU hardware on side B')
+    pins = {s[4:] for s in sides if s in ('cpu-fp32', 'cpu-fp64')}
+    if mode == 'cpu-fp64':
+        pins.add('fp64')
+    if cpu_dtype is not None:
+        pins.add(cpu_dtype)
+    if len(pins) > 1:
+        raise ValueError('conflicting CPU precision in mode, side ID and cpu_dtype')
+    return plan_cpu_reference(requested_dtype=next(iter(pins), 'auto'), **kwargs)
+
+
+def _expected_distributions(query, cpu):
+    fw = framework_key(query['framework'], query['hardware_family'])
+    if cpu and not cpu['same_framework_on_cpu'] and fw not in ('torch', 'pytorch', 'transformers', 'diffusers'):
+        if cpu['backend'] == 'diffusers-eager-cpu':
+            return {'diffusers'}
+        if cpu['backend'].startswith('pytorch-'):
+            return {'torch', 'pytorch', 'transformers'}
+    return {'pytorch': {'torch', 'pytorch'}, 'vllm-ascend': {'vllm', 'vllm-ascend'}}.get(fw, {fw})
+
+
+def _reuse_parity(paths, recipes, cpu):
+    """Bind current parity inputs to the selected stacks without fabricating strict receipts."""
+    if all(p is None for p in paths):
+        return None
+    if any(p is None for p in paths) or Path(paths[0]).samefile(paths[1]):
+        raise ValueError('supply distinct --parity-a and --parity-b bundles together')
+    from hashlib import sha256
+    from tools.environment_receipt import validate_parity_bundle
+    from tools.check_env_parity import check_parity, read_parity_input
+
+    bundles, digests = [], {}
+    for key, path in zip(('side_a', 'side_b'), paths):
+        raw = Path(path).read_bytes()
+        doc = read_parity_input(raw)
+        validate_parity_bundle(doc)
+        query = recipes[key]['query']
+        expected = {'ascend': 'cann', 'nvidia': 'cuda', 'cpu': 'cpu'}.get(query['hardware_family'])
+        if (expected and expected != doc['backend']) or (doc['backend'] == 'cpu' and expected != 'cpu'):
+            raise ValueError(f'{key} parity backend conflicts with the selected hardware')
+        names = _expected_distributions(query, cpu if key == 'side_b' else None)
+        if doc['framework']['name'].lower().replace('_', '-') not in names:
+            raise ValueError(f'{key} parity framework conflicts with the selected stack')
+        digests[key] = sha256(raw).hexdigest()
+        bundles.append(doc)
+    if ('checkpoint_sha256' in bundles[0]) != ('checkpoint_sha256' in bundles[1]):
+        raise ValueError('a checkpoint comparison requires digests from both sides')
+    return dict(check_parity(*bundles), input_sha256=digests)
+
+
+def _next_steps(parity, recipes, cpu):
+    steps = ['community_lookup']
+    if parity is None:
+        steps.append('check_parity')
+    elif not parity['passed']:
+        return steps + ['resolve_parity']
+    if not all(side['matched'] for side in recipes.values()):
+        steps.append('custom_recipe')
+    if cpu and cpu['scope_mode'] != 'full-model':
+        steps.append('bound_cpu_scope')
+    return steps + ['bind']
+
+
+def _compact(result):
+    fields = ('status', 'runnable', 'todo', 'recipes', 'cpu_dtype', 'cpu_backend', 'cpu_scope',
+              'parity', 'intentional_diffs', 'mismatches', 'next')
+    return {name: result[name] for name in fields if result[name] is not None and result[name] != []}
 
 
 def _default_contracts(profile, task, sides):
@@ -47,6 +140,8 @@ def _default_contracts(profile, task, sides):
         exact_required += ['noise-sha256', 'timestep-schedule', 'batch-sample-ids']
     else:
         exact_required += ['token-ids', 'attention-mask']
+        if task == 'rl':
+            exact_required += ['action-positions', 'action-mask', 'eos-truncation', 'valid-action-count', 'rewards']
     contracts = {
         'exact-checks.json': dict(
             schema_version=1,
@@ -71,7 +166,7 @@ def _default_contracts(profile, task, sides):
 
 
 def _adapter_hint(framework, profile, is_cpu_ref=False):
-    if profile in ('nb-diffusion-v1', 'nb-diffusion-train-v1'):
+    if profile == 'nb-diffusion-v1':
         return str(_ADAPTER_DIR / 'diffusion_capture.py')
     fw = str(framework or '').strip().lower()
     if not is_cpu_ref and fw in ('vllm', 'vllm-ascend', 'vllm_ascend'):
@@ -83,7 +178,8 @@ def _adapter_hint(framework, profile, is_cpu_ref=False):
 
 def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
                    dtype='bf16', mode='paired', profile='nb-default-v1',
-                   cpu_dtype='fp64', hardware_a=None, hardware_b=None,
+                   cpu_dtype=None, hardware_a=None, hardware_b=None, framework_b=None,
+                   parity_a=None, parity_b=None,
                    model_source=None, limits=None, custom_requirements=None,
                    param_count=None, checkpoint_bytes=None, host_ram_bytes=None):
     """Initialize a complete case workspace in one command."""
@@ -97,62 +193,60 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     elif profile == 'nb-diffusion-train-v1' and task == 'sft':
         recipe_task = 'diffusion-train'
     root = Path(case_dir).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    for sub in ('inputs', 'contracts', 'environments', 'result'):
-        (root / sub).mkdir(exist_ok=True)
-
-    plan = init_plan(task, list(sides), dtype=dtype, mode=mode, profile=profile, cpu_dtype=cpu_dtype)
+    sides = list(sides)
+    frameworks = dict(side_a=framework, side_b=framework_b if framework_b is not None else framework)
+    if any(not isinstance(fw, str) or not fw.strip() for fw in frameworks.values()):
+        raise ValueError('both frameworks must be non-empty')
+    ref = framework_key(framework_b, 'cpu') if framework_b else None
+    cpu_plan = _cpu_plan(mode, sides, cpu_dtype, hardware_b, framework=framework, reference_framework=ref,
+                         task=task, profile=profile, param_count=param_count,
+                         checkpoint_bytes=checkpoint_bytes, host_ram_bytes=host_ram_bytes)
+    plan = init_plan(task, sides, dtype=dtype, mode=mode, profile=profile,
+                     cpu_dtype=cpu_plan['cpu_dtype'] if cpu_plan else 'fp64')
     resolved_sides = plan['workload']['sides']
     a, b = resolved_sides
-
-    # Lookup standard collection recipes for both sides.
-    hw_a = hardware_a or a
-    hw_b = hardware_b or ('CPU' if mode in ('cpu-fp64', 'cpu-ref') else b)
-    recipes = dict(
-        side_a=lookup_recipe(hardware=hw_a, task=recipe_task, framework=framework),
-        side_b=lookup_recipe(hardware=hw_b, task=recipe_task, framework=framework),
-    )
-    _write_new_json(root / 'recipe-lookup.json', recipes)
-
-    cpu_plan = None
-    if mode in ('cpu-fp64', 'cpu-ref'):
-        cpu_plan = plan_cpu_reference(
-            framework=framework, task=task, profile=profile,
-            param_count=param_count, checkpoint_bytes=checkpoint_bytes,
-            host_ram_bytes=host_ram_bytes,
-            requested_dtype='fp64' if mode == 'cpu-fp64' else ('auto' if param_count or checkpoint_bytes else cpu_dtype),
-        )
-        _write_new_json(root / 'cpu-reference-plan.json', cpu_plan)
-
+    hardware = dict(side_a=hardware_a or a, side_b=hardware_b or ('CPU' if cpu_plan else b))
+    if cpu_plan and hardware_family(hardware['side_a']) == 'cpu':
+        raise ValueError('CPU reference requires an accelerator target')
+    recipes = lookup_pair(hardware=hardware, frameworks=frameworks, task=recipe_task, profile=profile)
+    parity = _reuse_parity((parity_a, parity_b), recipes, cpu_plan)
+    steps = _next_steps(parity, recipes, cpu_plan)
     now = datetime.now(timezone.utc).isoformat()
     request_doc = dict(
         schema_version=1,
         created_at=now,
         model=model,
         framework=framework,
+        frameworks=frameworks,
         task=task,
         mode=mode,
         profile=profile,
         dtype=dtype,
         sides=resolved_sides,
-        hardware=dict(side_a=hw_a, side_b=hw_b),
+        hardware=hardware,
         model_source=model_source,
         limits=limits or 'No additional constraints',
         custom_requirements=custom_requirements,
         failure_policy='diagnose',
         completion_goal='restore_original_acceptance',
-        recommended_adapters=dict(
-            side_a=_adapter_hint(framework, profile, is_cpu_ref=False),
-            side_b=_adapter_hint(framework, profile, is_cpu_ref=(mode in ('cpu-fp64', 'cpu-ref'))),
-        ),
+        recommended_adapters={
+            side: _adapter_hint(fw, profile, recipes[side]['query']['hardware_family'] == 'cpu')
+            if task == 'inference' and recipes[side]['matched'] else None
+            for side, fw in frameworks.items()
+        },
     )
-    _write_new_json(root / 'request.json', request_doc)
-
+    actions = {
+        'community_lookup': 'Check community',
+        'check_parity': 'verify environment parity',
+        'resolve_parity': 'resolve mismatches in parity.json and recheck before capture',
+        'custom_recipe': 'supply a custom collection method for unmatched sides',
+        'bound_cpu_scope': 'record a bounded CPU reference scope',
+        'bind': 'complete contracts and bind plan.json with case adapters',
+    }
     state = state_template()
     state.update(
         stage='community_lookup',
-        next_action='Check community, verify environment parity, complete contracts and bind plan.json '
-                    'with case adapters before running the bound plan.',
+        next_action=', '.join(actions[key] for key in steps) + '.',
         failure_policy='diagnose',
         completion_goal='restore_original_acceptance',
         stage_telemetry=dict(stages=[dict(stage='request', entered_at=now, exited_at=now, attempts=1, command_wall_seconds=0.0)]),
@@ -160,28 +254,34 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     check = validate_state(state, request=request_doc, case_dir=root)
     if check['status'] != 'ok':
         raise ValueError('bootstrapped case-state failed validation: ' + '; '.join(check['problems']))
-    _write_new_json(root / 'case-state.json', state)
-
-    _write_new_json(root / 'plan.json', plan)
+    documents = {'request.json': request_doc, 'recipe-lookup.json': recipes, 'plan.json': plan}
+    if cpu_plan:
+        documents['cpu-reference-plan.json'] = cpu_plan
+    if parity:
+        documents['parity.json'] = parity
     for name, doc in _default_contracts(profile, task, resolved_sides).items():
-        _write_new_json(root / 'contracts' / name, doc)
+        documents['contracts/' + name] = doc
     for side in resolved_sides:
-        _write_new_json(root / 'environments' / f'{side}.json', dict(env={}, path_prepend=[], argv_prefix=[]))
+        documents[f'environments/{side}.json'] = dict(env={}, path_prepend=[], argv_prefix=[])
+    documents['case-state.json'] = state
+    _save_case(root, documents)
 
     todo = unbound_stages(plan)
     return dict(
-        status='bootstrapped', runnable=not todo, todo=todo,
+        status='bootstrapped', runnable=not todo and 'bind' in steps, todo=todo,
         case_dir=str(root),
         sides=resolved_sides,
         profile=profile,
         mode=mode,
-        recipes=dict(
-            side_a=[r['id'] for r in recipes['side_a']['recipes']],
-            side_b=[r['id'] for r in recipes['side_b']['recipes']],
-        ),
+        recipes={side: [r['id'] for r in lookup['recipes']] for side, lookup in recipes.items()},
         cpu_dtype=cpu_plan['cpu_dtype'] if cpu_plan else None,
         cpu_backend=cpu_plan['backend'] if cpu_plan else None,
+        cpu_scope=cpu_plan['scope_mode'] if cpu_plan else None,
         adapters=request_doc['recommended_adapters'],
+        parity=parity['status'] if parity else 'pending',
+        mismatches=[m['library'] for m in parity['mismatches']] if parity else [],
+        intentional_diffs=[m['library'] for m in parity['intentional_diffs']] if parity else [],
+        next=steps,
     )
 
 
@@ -196,7 +296,11 @@ def main(argv=None):
     parser.add_argument('--dtype', default='bf16', choices=('bf16', 'fp16', 'fp32'))
     parser.add_argument('--mode', default='paired', choices=('paired', 'cpu-fp64', 'cpu-ref'))
     parser.add_argument('--profile', default='nb-default-v1', choices=('nb-default-v1', 'nb-diffusion-v1', 'nb-diffusion-train-v1'))
-    parser.add_argument('--cpu-dtype', default='fp64', choices=('fp64', 'fp32'))
+    parser.add_argument('--cpu-dtype', choices=('fp64', 'fp32'), help='pin CPU dtype, otherwise plan from size/RAM')
+    parser.add_argument('--framework-b', help='side B stack if different from --framework')
+    parser.add_argument('--parity-a', type=Path, help='current side A --include-source-state --parity-output bundle')
+    parser.add_argument('--parity-b', type=Path, help='corresponding side B bundle')
+    parser.add_argument('--summary', action='store_true', help='compact routing result, full files remain in CASE')
     parser.add_argument('--hardware-a')
     parser.add_argument('--hardware-b')
     parser.add_argument('--model-source')
@@ -207,27 +311,12 @@ def main(argv=None):
     parser.add_argument('--host-ram-bytes', type=int)
     args = parser.parse_args(argv)
     try:
-        summary = bootstrap_case(
-            args.case_dir,
-            model=args.model,
-            framework=args.framework,
-            task=args.task,
-            sides=[s.strip() for s in args.sides.split(',') if s.strip()],
-            dtype=args.dtype,
-            mode=args.mode,
-            profile=args.profile,
-            cpu_dtype=args.cpu_dtype,
-            hardware_a=args.hardware_a,
-            hardware_b=args.hardware_b,
-            model_source=args.model_source,
-            limits=args.limits,
-            custom_requirements=args.custom_requirements,
-            param_count=args.param_count,
-            checkpoint_bytes=args.checkpoint_bytes,
-            host_ram_bytes=args.host_ram_bytes,
-        )
-        print(json.dumps(summary, ensure_ascii=False))
-        return 0
+        options = vars(args).copy()
+        compact = options.pop('summary')
+        options['sides'] = [s.strip() for s in args.sides.split(',') if s.strip()]
+        result = bootstrap_case(**options)
+        print(json.dumps(_compact(result) if compact else result, separators=(',', ':'), ensure_ascii=False))
+        return 1 if result['parity'] == 'mismatch' else 0
     except (OSError, ValueError) as exc:
         print(json.dumps(dict(status='error', reason=str(exc))))
         return 2

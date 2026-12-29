@@ -62,7 +62,7 @@ The [workflow](skills/numericbridge/references/workflow.md) loads only the metho
 Task recipes & profiles: [Inference](skills/precision-compare/references/inference.md) · [SFT](skills/precision-compare/references/sft.md) · [RL](skills/precision-compare/references/rl.md) · [Diffusion / Video](skills/precision-compare/references/diffusion.md) ([`nb-diffusion-v1`](skills/precision-compare/references/acceptance.md), pure-NumPy `compare_media.py` SSIM/PSNR/temporal checks).
 
 Workflow accelerators (`v0.3.1`):
-- **Setup & parity**: One-shot case init (`tools/bootstrap_case.py`), pre-run environment parity gate (`tools/check_env_parity.py`), and full-chain CPU reference protocol (`tools/cpu_reference.py`).
+- **Setup & parity**: [Case setup](skills/numericbridge/references/stage-setup-compare.md) selects recipes per side, plans CPU precision and can check both environment bundles in one call. Use `tools.bootstrap_case --summary` for Agent runs.
 - **Capture & optimization**: `hardware × task × framework` recipes (`tools/recipe_lookup.py` + `skills/precision-compare/scripts/adapters/`), native diffusion tensor stages (`compare_tensors.py` / `triage.py`), and optional Ascend `cannbot` handoff (`skills/operator-optimize/scripts/cannbot_handoff.py`).
 - **Lean agent context**: Progressive-disclosure stage playbooks (`stage-*.md`), lightweight semantic XML guardrails, and log condensation (`tools/summarize_log.py`).
 

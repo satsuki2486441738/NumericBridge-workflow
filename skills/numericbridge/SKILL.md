@@ -11,7 +11,7 @@ description: Run the NumericBridge precision workflow for inference, SFT, RL, or
 
 | Situation | First action | Reference |
 |---|---|---|
-| **New case** | Confirm missing scope/grants, then run `tools/bootstrap_case.py` (1-shot init) | [request.md](references/request.md) · [workflow.md](references/workflow.md) |
+| **New case** | Confirm missing scope/grants, then run `tools.bootstrap_case --summary` | [request.md](references/request.md) · [workflow.md](references/workflow.md) |
 | **Resume existing case** | Read and validate `case-state.json`, reconcile live jobs, load only the active stage | [workflow.md](references/workflow.md#stages-and-handoffs) |
 | **User needs a prompt template** | Share the bilingual XML-structured template | [prompt-template.md](references/prompt-template.md) |
 

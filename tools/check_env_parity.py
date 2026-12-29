@@ -11,7 +11,7 @@ CLI:
 Exit: 0 when parity passes, 1 when unintended version mismatches are detected, 2 on invalid input.
 """
 
-__all__ = ['check_parity', 'normalize_version']
+__all__ = ['check_parity', 'normalize_version', 'read_parity_input']
 import argparse
 import json
 from pathlib import Path
@@ -22,7 +22,7 @@ import sys
 SHARED_CORE_LIBS = frozenset({
     'transformers', 'peft', 'accelerate', 'trl', 'diffusers', 'vllm', 'sglang',
     'axolotl', 'llamafactory', 'llama-factory', 'ms-swift', 'openrlhf', 'slime',
-    'verl', 'mindspeed', 'mindspeed-llm', 'torch',
+    'verl', 'mindspeed', 'mindspeed-llm', 'mindspeed-rl', 'nemo-rl', 'areal', 'roll', 'torch',
 })
 # Backend-specific packages that legitimately exist on only one side.
 BACKEND_ONLY_LIBS = frozenset({
@@ -88,6 +88,8 @@ def check_parity(side_a, side_b, *, allow_diff=(), allow_framework_diff=False,
     """Compare core library versions and model/framework parity between side A and side B."""
     if not isinstance(side_a, dict) or not isinstance(side_b, dict):
         raise ValueError('side_a and side_b must be JSON objects')
+    if any('framework' in side and not isinstance(side['framework'], dict) for side in (side_a, side_b)):
+        raise ValueError('framework must be a JSON object')
     allowed = {_norm_lib(name) for name in allow_diff}
     libs_a = _extract_libs(side_a, libraries_a)
     libs_b = _extract_libs(side_b, libraries_b)
@@ -149,6 +151,8 @@ def check_parity(side_a, side_b, *, allow_diff=(), allow_framework_diff=False,
             reason='checkpoint SHA-256 differs between sides; verify weights before comparing',
         ))
 
+    if not shared and not mismatches:
+        raise ValueError('no shared non-backend library versions to check')
     status = 'ok' if not mismatches else 'mismatch'
     return dict(
         kind='environment-parity',
@@ -161,9 +165,17 @@ def check_parity(side_a, side_b, *, allow_diff=(), allow_framework_diff=False,
     )
 
 
-def _load(path):
-    with Path(path).open(encoding='utf-8') as stream:
-        return json.load(stream)
+def read_parity_input(raw):
+    """Reject ambiguous receipts before comparing or binding the bytes to a case."""
+    def unique(items):
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError('duplicate field in parity input')
+        return result
+
+    doc = json.loads(raw, object_pairs_hook=unique)
+    json.dumps(doc, allow_nan=False)
+    return doc
 
 
 def main(argv=None):
@@ -178,7 +190,7 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, help='write full parity JSON to this new path and print compact summary')
     args = parser.parse_args(argv)
     try:
-        report = check_parity(_load(args.side_a), _load(args.side_b),
+        report = check_parity(read_parity_input(args.side_a.read_bytes()), read_parity_input(args.side_b.read_bytes()),
                               allow_diff=args.allow_diff,
                               allow_framework_diff=args.allow_framework_diff)
         text = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + '\n'

@@ -9,10 +9,10 @@ Start from the confirmed workload, reference, observation points, and existing e
 
 ## Collect
 
-1. **Use the matching recipe** from bootstrap’s `recipe-lookup.json`. For missing or changed stacks run `python -B -m tools.recipe_lookup --hardware HW --task inference|sft|rl|diffusion --framework FW --output recipe.json` from the checkout root or installed `precision-compare/scripts/` (backed by [recipes/index.json](references/recipes/index.json)):
+1. **Use the matching recipe** from bootstrap’s `recipe-lookup.json`. For missing or changed stacks run `python -B -m tools.recipe_lookup --hardware HW --task inference|sft|rl|diffusion --framework FW --profile PROFILE --output recipe.json` from the checkout root or installed `precision-compare/scripts/` (backed by [recipes/index.json](references/recipes/index.json)):
    - [vLLM / serving engines](references/recipes/vllm-inference.md) (NVIDIA, Ascend 910C, and CPU redirect → PyTorch eager CPU)
    - [Transformers / PyTorch](references/recipes/transformers-inference-sft.md) (NVIDIA, Ascend 910C, CPU FP64/FP32)
-   - [SFT & RL trainers](references/recipes/sft-trainers.md) (LlamaFactory, Axolotl, ms-swift, TRL, OpenRLHF, Slime, VeRL, MindSpeed)
+   - [SFT trainers](references/recipes/sft-trainers.md) or [RL update and CPU replay](references/recipes/rl-update.md)
    - [Diffusion & video generation](references/recipes/diffusion-generation.md) (Diffusers / DiT / MiniMax H3)
 2. **Read only the matching task guide**:
    - [Inference](references/inference.md) — target scores, top-100 distributions, cache stages
@@ -22,8 +22,8 @@ Start from the confirmed workload, reference, observation points, and existing e
    - [CPU reference](references/cpu-reference.md) — single-accelerator vs. CPU FP64/FP32 planning and RAM budget
    - Load [layerwise](references/layerwise.md) **only** when internal boundary observations are in scope.
 3. **Run cleanly and in parallel**:
-   - Verify cross-side parity with `python -B -m tools.check_env_parity` before burning compute.
-   - Prefer built-in adapters (`scripts/adapters/vllm_capture.py`, `transformers_capture.py`, `diffusion_capture.py`) over writing boilerplate from scratch.
+   - Require current passing parity before capture. Reuse a matching bootstrap check or run `python -B -m tools.check_env_parity`.
+   - For supported inference, use built-in adapters (`scripts/adapters/vllm_capture.py`, `transformers_capture.py`, `diffusion_capture.py`). Training needs native backward/update capture.
    - Run independent A/B captures concurrently (`--jobs 2`) while preserving native operators, state transitions, and dtype identity. Read [comparison.md](references/comparison.md) for comparator CLI contracts and metric definitions.
 
 ## Judge

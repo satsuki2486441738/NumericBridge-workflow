@@ -22,7 +22,31 @@ One valid update + next rollout checks a single handoff; multi-step drift, long 
 1. Verify common initial model and optimizer state, then pair scoring, reward/advantage, loss, selected gradients, and actual parameter deltas for each in-scope stage.
 2. If online rollout divergence breaks pairing, replay the smallest valid fixed trajectory batch on both stacks from matched state (reuse existing paired captures; replay only missing stages).
 3. Missing required native capture → mark aligned comparison incomplete. CPU recomputation or score-only probes cover only their own stages.
-4. **Group-centered reward gradient check**: Record post-filter/post-mask mixed-group and valid-action counts on both sides plus a nonzero reward-driven reference gradient **before** cross-prompt aggregation in the comparison receipt (an optimizer step or nonzero total gradient does **not** satisfy this check). If missing, reuse matching evidence or run the smallest [fixed mixed-reward replay](../examples/minimal-precision-batch.md#fixed-precision-batch); keep online and replay results separate and do not rerun the online batch just to fill this gap.
+4. For group-centered objectives, check [reward coverage](#group-centered-reward-coverage) before scheduling more work.
+
+## Group-centered reward coverage
+
+Record post-mask mixed-group and valid-action counts on both sides. Measure the reference reward gradient per prompt before aggregation. A total gradient or optimizer step cannot establish this coverage.
+
+With paired [collector summaries](../scripts/rl_coverage.py), run the decision once. Pass B as reference. Add `--fixed-a FILE --fixed-b FILE` to consult an existing replay only if the online evidence has a gap.
+
+```sh
+python -B scripts/rl_coverage.py --sides A B --side-a A.json --side-b B.json --output NEW.json
+```
+
+```xml
+<group_coverage>
+  <evaluate>Use matched starting state, trajectory and masks. Exclude fully masked completions from the mixed-reward test.</evaluate>
+  <reuse when="reuse_online or reuse_fixed">Retain counts and the source in the comparison receipt. Keep replay evidence separate.</reuse>
+  <repair when="replay_fixed">Reuse matching evidence or collect the smallest valid fixed batch once. Recheck only missing stages.</repair>
+  <stop when="incomplete">Report remaining gaps after the fixed check. Do not repeat the online batch for coverage.</stop>
+  <inspect when="align_state, diagnose_exact or inspect_gradient">Resolve the indicated state, invariant or measured zero gradient before claiming coverage.</inspect>
+</group_coverage>
+```
+
+Use the [fixed mixed-reward replay](../examples/minimal-precision-batch.md#fixed-precision-batch) when applicable. A covered result addresses this check alone. Keep all native, exact and numerical acceptance requirements.
+
+## Replay inputs and training stages
 
 **Fixed inputs & exact checks:**
 - For replay, fix prompt/response IDs, action positions, masks, and EOS/truncation.

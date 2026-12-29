@@ -8,8 +8,6 @@ contract on the target and reference. Receipts contain no hostnames, system path
 or environment dumps. Package metadata is explicitly labelled as installed.
 """
 import argparse
-import ctypes
-import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -29,7 +27,7 @@ _SHA256 = re.compile(r'[0-9a-f]{64}')
 _PARITY_PACKAGES = (
     'torch', 'transformers', 'peft', 'accelerate', 'trl', 'diffusers', 'vllm',
     'sglang', 'axolotl', 'llamafactory', 'ms-swift', 'openrlhf', 'slime',
-    'verl', 'mindspeed', 'mindspeed-llm',
+    'verl', 'mindspeed', 'mindspeed-llm', 'mindspeed-rl', 'nemo-rl', 'areal', 'roll',
 )
 _UNKNOWNS = {'unknown', 'n/a', 'none', 'null', 'not-applicable', 'not-recorded'}
 _SOURCES = {'framework': {'installed-distribution', 'native-evidence'},
@@ -49,6 +47,7 @@ def _entry(value=None, source=None, applies=True):
 
 
 def _distribution(name):
+    import importlib.metadata
     if not _COMPONENT.fullmatch(name):
         raise ValueError('expected a Python distribution name')
     try:
@@ -74,6 +73,7 @@ def _loaded_paths(pattern):
 
 
 def _cuda_runtime():
+    import ctypes
     paths = _loaded_paths(re.compile(r'libcudart(?:-[\da-f]+)?\.so(?:\.\d+)*'))
     if len(paths) != 1 or not hasattr(os, 'RTLD_NOLOAD'):
         return None
@@ -159,6 +159,7 @@ def _cuda_hardware():
 
 def _source_state_for(name):
     """Detect editable/local-git cleanliness for a distribution without leaking paths."""
+    import importlib.metadata
     try:
         dist = importlib.metadata.distribution(name)
     except importlib.metadata.PackageNotFoundError:
@@ -300,6 +301,7 @@ def validate_receipt(receipt):
 
 def collect_parity_bundle(receipt, *, extra_packages=(), checkpoint_sha256=None):
     """Build a check_env_parity.py input JSON from a validated strict receipt + installed core libraries."""
+    import importlib.metadata
     validate_receipt(receipt)
     names = []
     seen = set()
@@ -338,6 +340,38 @@ def collect_parity_bundle(receipt, *, extra_packages=(), checkpoint_sha256=None)
             raise ValueError('checkpoint_sha256 must be a 64-char lowercase hex SHA-256')
         bundle['checkpoint_sha256'] = digest
     return bundle
+
+
+def validate_parity_bundle(bundle):
+    """Check an observed --include-source-state --parity-output bundle before reusing it."""
+    required = {'kind', 'schema_version', 'backend', 'framework', 'libraries', 'source_state'}
+    if (not isinstance(bundle, dict) or not required <= set(bundle) <= required | {'checkpoint_sha256'}
+            or bundle['kind'] != 'environment-parity-input' or type(bundle['schema_version']) is not int
+            or bundle['schema_version'] != 1 or bundle['backend'] not in _BACKENDS):
+        raise ValueError('expected environment_receipt --include-source-state --parity-output')
+    fw = bundle['framework']
+    if (not isinstance(fw, dict) or fw.get('status') != 'observed'
+            or not isinstance(fw.get('name'), str) or not _COMPONENT.fullmatch(fw['name'])
+            or not isinstance(fw.get('source'), str) or fw['source'] not in _SOURCES['framework']
+            or _entry(fw.get('value'), fw['source'])['status'] != 'observed'):
+        raise ValueError('parity input requires an observed framework and version')
+    states = bundle['source_state']
+    if not isinstance(states, dict) or 'framework' not in states or set(states) - {'framework', 'plugin'}:
+        raise ValueError('parity input requires framework source state')
+    for name, state in states.items():
+        _validate_source_state(state, name)
+    if 'checkpoint_sha256' in bundle and (not isinstance(bundle['checkpoint_sha256'], str)
+                                          or not _SHA256.fullmatch(bundle['checkpoint_sha256'])):
+        raise ValueError('invalid parity input checkpoint_sha256')
+    libs = bundle['libraries']
+    if not isinstance(libs, dict) or not libs:
+        raise ValueError('parity input requires installed library versions')
+    versions = {fw['name'].lower().replace('_', '-'): fw['value']}
+    for name, version in libs.items():
+        if not _COMPONENT.fullmatch(name) or _entry(version, 'installed-distribution')['status'] != 'observed':
+            raise ValueError('invalid library observation in parity input')
+        if versions.setdefault(name.lower().replace('_', '-'), version) != version:
+            raise ValueError(f'conflicting versions of {name} in parity input')
 
 
 def write_receipt(path, receipt):

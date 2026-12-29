@@ -86,7 +86,7 @@
     {
       "id": "sft-trainers-accelerator",
       "hardware_families": ["nvidia", "ascend"],
-      "tasks": ["sft", "rl"],
+      "tasks": ["sft"],
       "frameworks": ["llamafactory", "axolotl", "ms-swift", "trl", "openrlhf", "slime", "verl", "mindspeed", "mindspeed-llm"],
       "profile": "nb-default-v1",
       "status": "standard",
@@ -101,6 +101,40 @@
       "pitfalls": [
         "Verify identical library versions across both sides (especially transformers, peft, accelerate, torch/torch-npu).",
         "Disable data shuffling and dropout; capture per-step loss, global/per-tensor gradients, and parameter updates."
+      ]
+    },
+    {
+      "id": "rl-update-accelerator",
+      "hardware_families": ["nvidia", "ascend"],
+      "tasks": ["rl"],
+      "frameworks": ["trl", "verl", "openrlhf", "slime", "nemo-rl", "ms-swift", "areal", "roll", "mindspeed-rl", "llamafactory", "axolotl", "mindspeed", "mindspeed-llm"],
+      "profile": "nb-default-v1",
+      "status": "requires-native-update",
+      "doc": "rl-update.md",
+      "recommended_backend": "native-trainer",
+      "avoid_cpu_port": false,
+      "deterministic_env": {"PYTHONHASHSEED": "0", "TOKENIZERS_PARALLELISM": "false"},
+      "capture_points": ["action_logprobs", "rewards", "advantages", "objective", "gradients", "postclip_gradients", "updates"],
+      "pitfalls": [
+        "Check native support on this device. Rollout scores alone cannot establish a trainer update.",
+        "Pair by policy version and token history. Replay only missing stages from matched state."
+      ]
+    },
+    {
+      "id": "rl-replay-cpu",
+      "hardware_families": ["cpu"],
+      "tasks": ["rl"],
+      "frameworks": ["torch", "pytorch", "transformers", "trl", "verl", "openrlhf", "slime", "nemo-rl", "ms-swift", "areal", "roll", "mindspeed-rl", "llamafactory", "axolotl", "mindspeed", "mindspeed-llm"],
+      "profile": "nb-default-v1",
+      "status": "fixed-trajectory-reference",
+      "doc": "rl-update.md",
+      "recommended_backend": "pytorch-eager-cpu",
+      "avoid_cpu_port": true,
+      "deterministic_env": {"PYTHONHASHSEED": "0", "TOKENIZERS_PARALLELISM": "false"},
+      "capture_points": ["action_logprobs", "rewards", "advantages", "objective", "gradients", "updates"],
+      "pitfalls": [
+        "Reuse a fixed trajectory with the same state, actions, rewards and masks. Label injected inputs.",
+        "A CPU replay only covers the stages it recomputes. Keep native and online evidence separate."
       ]
     },
     {

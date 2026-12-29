@@ -23,6 +23,18 @@ from tools.community_search import load_index, search
 - **Dependencies**: Contracts live in module docstrings; most modules use only the standard library (`tools/minimal_exchange.py` requires NumPy for distribution-source operations; `tools/preflight_env.py` optionally uses `packaging.requirements` with a stdlib fallback).
 - **Invocation**: From a checkout root (or an installed `precision-compare/scripts/` directory), run `python -B -m tools.<module> --help` (e.g. `tools.workflow`, `tools.bootstrap_case`, `tools.summarize_log`). Core shared modules keep compatibility wrappers under `skills/precision-compare/scripts/`, while `v0.3.0+` helpers (`bootstrap_case`, `check_env_parity`, `cpu_reference`, `recipe_lookup`, `summarize_log`, `workflow_controller`, `native_vllm`, `remote_stage`, `minimal_exchange`, `strict_pr`) are invoked via `-m tools.<module>`; RSI imports `tools` directly.
 
+### Case setup
+
+```sh
+python -B -m tools.bootstrap_case --case-dir CASE --model MODEL --task rl --framework verl --framework-b trl --sides ascend-a,nvidia-b --summary
+```
+
+- `--framework` supplies the default for both sides. `--framework-b` overrides B. The request keeps both stack names. A recipe describes a method and still needs native preflight. Read adapter paths from `request.json`.
+- For `--mode cpu-ref --sides TARGET` give `--param-count` or `--checkpoint-bytes` and the reference host's `--host-ram-bytes` if available. An explicit CPU side ID or `--cpu-dtype` pins the precision. A bounded scope needs a recorded change of scope. Acceptance keeps the accelerator dtype.
+- Add `--parity-a FILE --parity-b FILE` only for current, independently collected `environment_receipt --include-source-state --parity-output` bundles. The check validates observed framework versions, known hardware families and common libraries. Supply checkpoint digests on both sides when available. A one-sided digest requires the missing counterpart. A library match alone cannot establish weight identity or receipt freshness.
+- Exit 0 writes an unbound template. With no bundles, run the separate parity check before capture. Exit 1 also writes the template and preserves conflicts in `parity.json` with input SHA-256s. Fix them and check fresh bundles into a new report. Exit 2 indicates invalid input or I/O error. Never substitute a parity report for the strict environment receipts.
+- Full JSON remains the default. `--summary` returns routing, unresolved stages, recipe IDs, CPU decisions and parity status. Follow the [setup guide](../skills/numericbridge/references/stage-setup-compare.md) before binding.
+
 ### Compact workflow reports
 
 For Agent runs, use `python -B -m tools.workflow run --plan PLAN --workspace WORK --output NEW.json`.
