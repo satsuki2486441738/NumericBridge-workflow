@@ -51,9 +51,10 @@ import sys
 
 
 def _source(ref, base):
-    path, name = str(ref), ''
-    if '.npz:' in path:
-        path, name = path.rsplit(':', 1)
+    # Inventory keys themselves contain colons (module:direction:leaf#call).
+    path, marker, name = str(ref).partition('.npz:')
+    if marker:
+        path += '.npz'
     path = Path(path) if Path(path).is_absolute() else Path(base) / path
     return path, name
 

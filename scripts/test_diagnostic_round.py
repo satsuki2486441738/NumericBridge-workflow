@@ -277,6 +277,15 @@ class ReplayRoundTests(unittest.TestCase):
         self.assertEqual(self.state.read_bytes(), saved)
         self.assertEqual((self.root / 'round.json').read_bytes(), before)
 
+    def test_capture_inventory_keys_work_directly_in_both_replay_paths(self):
+        import numpy as np
+        key = 'model.layers.3:forward:output.0#0'
+        np.savez(self.root / 'A-rank0.npz', **{key: np.eye(2)})
+        self.spec['self']['T'][1] = 'A-rank0.npz:' + key
+        self.write('up.json', self.spec)
+        self.assertEqual(self.invoke()['reason'], 'local_source_candidate')
+        self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'propagation_candidate')
+
     def test_never_reuses_changed_inputs_or_edited_results(self):
         self.invoke()
         before = self.state.read_bytes()
