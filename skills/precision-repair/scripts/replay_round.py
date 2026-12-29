@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Advance a trusted diagnostic ledger over saved cross-replay arrays (POSIX).
 
-Call: python scripts/replay_round.py --input round.json --state progress.json
+Call: python scripts/replay_round.py --auto --input round.json --state progress.json
+Batch: python scripts/replay_round.py --batch cases.json
 Input: v1 ledger for a failed numerical comparison. An offline row with
 cross_replay="spec.json" tests whether this boundary is a local-source candidate.
-Output: compact next action and newly recorded IDs. The separate, resumable
-v1 ledger holds full replay reports. No subprocesses or native jobs.
-Requires: NumPy. Reference files relative to the input ledger, arrays to their spec.
+Output: next action and budget. Auto returns summary, single or chain. Omit
+--auto for the original numerical-failure interface with all new IDs.
+Batch uses auto for independent plans and reports errors by case (exit 2).
+Evidence is relative to its ledger, arrays to the spec. Only computations
+need NumPy. No subprocesses or native jobs.
 """
 import argparse
 import fcntl
 from functools import cache
-import hashlib
 import importlib.util
 import json
 import os
@@ -32,11 +34,13 @@ rounds = _sibling('diagnostic_round')
 
 
 def _digest(doc):
+    import hashlib
     payload = json.dumps(doc, sort_keys=True, separators=(',', ':'), allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _hash_stream(stream):
+    import hashlib
     h = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
         h.update(chunk)
@@ -47,26 +51,42 @@ def _save(path, ledger, *, create=False):
     session = ledger['replay_session']
     session.pop('checksum', None)
     session['checksum'] = _digest(ledger)
-    _sibling('diagnosis_state')._write(path, ledger, create=create, compact=True)
+    _sibling('state_io').write(path, ledger, create=create, compact=True)
 
 
-def _open(plan, raw, state, *, resume):
-    binding = dict(plan=str(plan), sha256=hashlib.sha256(raw).hexdigest())
-    if resume:
-        ledger = json.loads(state.read_bytes())
-        session = ledger['replay_session']
-        if session.pop('checksum') != _digest(ledger) or session['binding'] != binding:
-            raise ValueError('ledger or replay progress changed')
-        for name, saved in session['files'].items():
-            with (plan.parent / name).open('rb') as stream:
-                if _hash_stream(stream) != saved:
-                    raise ValueError('replay evidence changed: ' + name)
-        return ledger
+def _binding(plan, raw):
+    import hashlib
+    return dict(plan=str(plan), sha256=hashlib.sha256(raw).hexdigest())
 
-    ledger = json.loads(raw)
-    rounds.next_action(ledger)
+
+def _resume(plan, raw, state):
+    ledger = json.loads(state.read_bytes())
+    session = ledger['replay_session']
+    if session.pop('checksum') != _digest(ledger) or session['binding'] != _binding(plan, raw):
+        raise ValueError('ledger or replay progress changed')
+    for name, saved in session['files'].items():
+        with (plan.parent / name).open('rb') as stream:
+            if _hash_stream(stream) != saved:
+                raise ValueError('replay evidence changed: ' + name)
+    # Older progress could mistake two spellings of one archive member
+    # for independent controls. Recheck only consumed, decisive specs.
+    if 'member_check' not in session:
+        for row in ledger['checks']:
+            name = row.get('cross_replay')
+            if (name not in session['files'] or 'replay_report' not in row
+                    or row.get('outcome') not in ('match', 'mismatch')):
+                continue
+            path = (plan.parent / name).resolve()
+            controls = json.loads(path.read_bytes())['self']
+            if any(_sibling('replay')._aliased(controls[side], path.parent) for side in ('T', 'I')):
+                raise ValueError('aliased legacy replay control, reconcile check ' + row['id'])
+    return ledger
+
+
+def _start(plan, raw, ledger):
+    import hashlib
     trigger = ledger['trigger']
-    if 'replay_session' in ledger or trigger.get('verdict') != 'fail':
+    if trigger.get('verdict') != 'fail':
         raise ValueError('use a fresh plan with failed numerical acceptance')
     path = plan.parent / trigger['evidence']
     data = path.read_bytes()
@@ -77,6 +97,13 @@ def _open(plan, raw, state, *, resume):
             or any(r.get('result') != 'pass' for r in gate.get('exact', []))
             or not any(r.get('result') == 'fail' for r in gate.get('checks', []))):
         raise ValueError('need numerical failure with comparable captures and no exact mismatch')
+    ledger['replay_session'] = dict(binding=_binding(plan, raw), member_check=1,
+                                    files={trigger['evidence']: hashlib.sha256(data).hexdigest()})
+
+
+def _validate_plan(ledger):
+    if 'replay_session' in ledger:
+        raise ValueError('use the original plan and a separate progress file')
     specs = {}
     for row in ledger['checks']:
         name = row.get('cross_replay')
@@ -84,14 +111,11 @@ def _open(plan, raw, state, *, resume):
             raise ValueError('cross_replay requires an offline check and a spec path')
         if name != specs.setdefault(row['fingerprint'], name):
             raise ValueError('same fingerprint must use the same cross_replay spec')
-    ledger['replay_session'] = dict(binding=binding, files={trigger['evidence']: hashlib.sha256(data).hexdigest()})
-    return ledger
 
 
 def _cross(root, name, files):
     """Hash and load from the same open file. Release all arrays between checks."""
-    from contextlib import ExitStack
-    import numpy as np
+    import hashlib
 
     replay = _sibling('replay')
     spec_path = root / name
@@ -100,25 +124,13 @@ def _cross(root, name, files):
     if files.setdefault(name, digest) != digest:
         raise ValueError('replay spec changed')
     base = spec_path.resolve().parent
-    sources, arrays = {}, {}
 
-    def read(ref):
-        path, key = replay._source(ref, base)
-        if path not in sources:
-            stream = stack.enter_context(path.open('rb'))
-            digest = _hash_stream(stream)
-            if files.setdefault(os.path.relpath(path, root), digest) != digest:
-                raise ValueError('replay arrays changed')
-            stream.seek(0)
-            loaded = np.load(stream, allow_pickle=False)
-            sources[path] = stack.enter_context(loaded) if hasattr(loaded, 'files') else loaded
-        data = sources[path]
-        if ref not in arrays:
-            arrays[ref] = data[key or data.files[0]] if hasattr(data, 'files') else data
-        return arrays[ref]
+    def verify(path, stream):
+        digest = _hash_stream(stream)
+        if files.setdefault(os.path.relpath(path, root), digest) != digest:
+            raise ValueError('replay arrays changed')
 
-    with ExitStack() as stack:
-        return replay.cross_replay(json.loads(data), base, reader=read)
+    return replay.cross_replay(json.loads(data), base, verify=verify)
 
 
 def _classify(report):
@@ -135,23 +147,49 @@ def _classify(report):
     return 'mismatch', None, None
 
 
-def _advance(plan, state, ledger, *, resume):
-    session = ledger['replay_session']
-    checks = {row['id']: row for row in ledger['checks']}
-    recorded = []
-    while True:
-        result = rounds.next_action(ledger)
-        if result['action'] != 'run_check':
-            break
+def _eligible(checks, result):
+    if result['action'] == 'run_check' and result['original_verdict'] == 'fail':
         row = checks[result['check_id']]
-        if row['kind'] != 'offline' or 'cross_replay' not in row or row.get('after'):
-            break
+        if row['kind'] == 'offline' and 'cross_replay' in row and not row.get('after'):
+            return row
+    return None
 
-        from zipfile import BadZipFile
 
-        # Reserve before computing. An interrupted calculation is reconciled
-        # as running, never silently charged again or used for attribution.
-        receipt = os.path.relpath(state, plan.parent)
+def _brief(result, recorded):
+    """Keep every actionable exception. Repeated upstream labels stay in the ledger."""
+    report = rounds.summary(result)
+    count = len(recorded)
+    report['mode'] = 'summary' if not count else 'single' if count == 1 else 'chain'
+    if count > 1:
+        report['added'] = count
+    if count and result['action'] != 'review':
+        report['last_propagation'] = recorded[-1]['id']
+    if not report['reused']:
+        del report['reused']
+    waiting, blockers = {}, []
+    for row in report.pop('deferred'):
+        reason = row['reason']
+        if reason in ('pending_dependency', 'budget'):
+            waiting[reason] = waiting.get(reason, 0) + 1
+        else:
+            blockers.append(row)
+    if waiting:
+        report['waiting'] = waiting
+    if blockers:
+        report['deferred'] = blockers
+    return report
+
+
+def _advance(plan, state, ledger, checks, row, *, resume):
+    import numpy  # Check the optional dependency before reserving a check.
+    from zipfile import BadZipFile
+
+    session = ledger['replay_session']
+    receipt = os.path.relpath(state, plan.parent)
+    recorded = []
+    while row is not None:
+        # Publish the previous result and next reservation together, before
+        # touching any new arrays. A crash leaves at most one in-flight check.
         row.update(phase='running', job_receipt=receipt)
         _save(state, ledger, create=not resume)
         resume = True
@@ -169,33 +207,113 @@ def _advance(plan, state, ledger, *, resume):
         recorded.append(dict(id=row['id'], label=report['label']))
         if reason:
             session['review'] = dict(check_id=row['id'], reason=reason, next=followup)
-        _save(state, ledger)
-    return dict(rounds.summary(result), recorded=recorded)
+        # Ask again only after new evidence. Promote a single check to a
+        # chain only if its result actually unlocks another approved replay.
+        try:
+            result = rounds.next_action(ledger)
+            row = _eligible(checks, result)
+        except Exception:
+            _save(state, ledger)
+            raise
+    _save(state, ledger)
+    return result, recorded
 
 
-def run(plan, state):
+def run(plan, state, *, auto=False):
     plan, state = Path(plan).resolve(), Path(state).absolute()
     if state.is_symlink() or (state.exists() and state.samefile(plan)):
         raise ValueError('progress must be separate from the input ledger')
     with plan.open('rb') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raw = stream.read()
         resume = state.exists()
-        ledger = _open(plan, stream.read(), state, resume=resume)
-        return _advance(plan, state, ledger, resume=resume)
+        ledger = _resume(plan, raw, state) if resume else json.loads(raw)
+        result = rounds.next_action(ledger)
+        checks = {row['id']: row for row in ledger['checks']}
+        row = _eligible(checks, result)
+        if not resume:
+            _validate_plan(ledger)
+            if not auto or row is not None:
+                _start(plan, raw, ledger)
+        recorded = []
+        if row is not None:
+            result, recorded = _advance(plan, state, ledger, checks, row, resume=resume)
+        return _brief(result, recorded) if auto else dict(rounds.summary(result), recorded=recorded)
+
+
+_INPUT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError)
+
+
+def _cases(path):
+    """Reject shared ledgers, state files and aliases before any case can run."""
+    path = Path(path).resolve()
+    manifest = json.loads(path.read_bytes())
+    rounds._schema(manifest)
+    items = manifest.get('cases')
+    if not isinstance(items, list) or not items:
+        raise ValueError('cases must be a nonempty list')
+    seen, cases = set(), {}
+
+    def unique(file):
+        if file.exists():
+            stat = file.stat()
+            identity = (stat.st_dev, stat.st_ino)
+        else:
+            identity = file.resolve()
+        if identity in seen:
+            raise ValueError('every input and state must be distinct: ' + str(file))
+        seen.add(identity)
+
+    unique(path)
+    for item in items:
+        rounds._object(item, 'case')
+        name = rounds._text(item.get('id'), 'case.id')
+        if name in cases:
+            raise ValueError('duplicate case ID: ' + name)
+        plan = path.parent / rounds._text(item.get('input'), 'case.input')
+        state = path.parent / rounds._text(item.get('state'), 'case.state')
+        if state.is_symlink():
+            raise ValueError('case.state cannot be a symlink')
+        unique(plan)
+        unique(state)
+        cases[name] = (plan, state)
+    return cases
+
+
+def batch(path):
+    # Independent cases share imported code only. Keep locks, evidence and
+    # budgets local to each ledger, even when another input is invalid.
+    results = {}
+    for name, (plan, state) in _cases(path).items():
+        try:
+            results[name] = run(plan, state, auto=True)
+        except _INPUT_ERRORS as exc:
+            results[name] = dict(status='invalid', reason=str(exc))
+    return dict(cases=results)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--input', type=Path, required=True)
-    parser.add_argument('--state', type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--input', type=Path)
+    inputs.add_argument('--batch', type=Path, help='v1 manifest of independent cases with id, input and state')
+    parser.add_argument('--state', type=Path)
+    parser.add_argument('--auto', action='store_true', help='route from the ledger with a compact decision')
     args = parser.parse_args(argv)
+    if bool(args.input) != bool(args.state):
+        parser.error('--state is required with --input and forbidden with --batch')
     try:
-        report = run(args.input, args.state)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        print(json.dumps(dict(status='invalid', reason=str(exc))))
-        return 2
+        if args.batch:
+            report = batch(args.batch)
+            failed = any(item.get('status') == 'invalid' for item in report['cases'].values())
+        else:
+            report = run(args.input, args.state, auto=args.auto)
+            failed = False
+    except _INPUT_ERRORS as exc:
+        report = dict(status='invalid', reason=str(exc))
+        failed = True
     print(json.dumps(report, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
-    return 0
+    return 2 if failed else 0
 
 
 if __name__ == '__main__':

@@ -6,7 +6,7 @@ Load this playbook only after acceptance fails, a native failure reproduces, or 
 
 Methods: [triage](../../precision-repair/SKILL.md#diagnose), [diagnostic rounds](../../precision-repair/references/diagnostic-round.md), [layerwise](../../precision-compare/references/layerwise.md).
 
-- Check setup parity and the first difference. Reconcile jobs and budget with `diagnostic_round.py round --input diagnostic-round.json --summary`. [Advance saved replays](../../precision-repair/references/offline-replay.md) only for approved offline checks.
+- Check setup parity and the first difference. For a ready ledger, [route approved offline checks](../../precision-repair/references/offline-replay.md) with `replay_round.py --auto`. This reconciles jobs and budget. For planning alone use `diagnostic_round.py round --summary`.
 - **Narrow layerwise captures hierarchically**: screen coarse block boundaries (`capture_boundaries.py` + `localize.py`) before dumping fine-grained child modules (never dump every layer on the first pass).
 - Only valid, decisive results unlock `depends_on`; verify probes against native controls. Record findings, blockers, and hypotheses in `diagnosis.json` and render `issues.md` (`diagnosis_state.py render --state diagnosis.json --output issues.md`, distinguishing workarounds from original-path fixes).
 - Route using the action returned by `diagnosis_state.py start`, `record --next` or `next`: `recompare` → `comparison`, `check`/`refine` → cheapest decisive check, `repair` → `repair`, `stop` → `delivery`. Route a localized operator judged with `operator_verdict.py` to `operator_optimization` per the entry gate below.

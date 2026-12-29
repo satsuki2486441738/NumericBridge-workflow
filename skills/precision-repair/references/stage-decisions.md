@@ -2,6 +2,12 @@
 
 Load this reference before final delivery to assign ownership, upstream decisions, and pass `diagnosis_state.py audit`.
 
+## Conclusion and evidence
+
+Choose `setup_capture`, `unsupported`, `expected_policy`, `inherent_difference`, `supported_defect` or `unresolved` for the conclusion. An in-bound operator alone cannot establish `inherent_difference`.
+
+Run `diagnosis_state.py render --state diagnosis.json --output issues.md`. Record discrepancy, coordinates, coverage, gaps, boundaries, ruled-out causes, one-factor controls, findings and next check. Cite evidence, revision and code when known.
+
 ## Audit gate rules
 
 `diagnosis_state.py audit --state diagnosis.json --case-dir .` enforces:

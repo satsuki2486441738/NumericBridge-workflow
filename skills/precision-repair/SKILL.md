@@ -5,7 +5,7 @@ description: Diagnose reproducible failures of supported native paths and numeri
 
 # Precision repair
 
-Run scripts from this skill. Open the guide for the current phase only.
+Run scripts here. Read the current phase only.
 
 <guardrails>
   <scope>Stay within the case grant. Draft against maintained upstream branches and submit only to NumericBridge intake. Never open upstream PRs directly.</scope>
@@ -15,16 +15,16 @@ Run scripts from this skill. Open the guide for the current phase only.
 
 ## Diagnose
 
-[Localize the failure](references/stage-localize.md). Start or resume on matching evidence and follow each returned action.
+[Localize the failure](references/stage-localize.md). Resume on matching evidence. Follow each action.
 
 ```sh
 python scripts/diagnosis_state.py start --state diagnosis.json --acceptance acceptance.json --report scores.json --community search.json
 python scripts/diagnosis_state.py record --next --state diagnosis.json --hypothesis H1 --label LABEL --finding TEXT --evidence PATH
 ```
 
-Repeat `--report` as needed. Omit unavailable options. For a reproduced native fault use `--native-failure TRIGGER.json` in place of `--acceptance`. Use `next` for full detail or existing `init` states.
+Reports and community data are optional. Repeat `--report` as needed. For reproduced native faults replace `--acceptance` with `--native-failure TRIGGER.json`. Use `next` for detail or prior `init` states.
 
-For multiple checks reconcile the [round ledger](references/diagnostic-round.md). With several saved cross-replays, [advance offline](references/offline-replay.md) until a review or budget stop.
+For an approved [ledger](references/diagnostic-round.md), [route saved checks](references/offline-replay.md) with `replay_round.py --auto`. Use [batch](references/replay-batch.md) for independent plans.
 
 ## Hand off to optimization
 

@@ -1,29 +1,33 @@
 # Follow saved cross-replays
 
-For multiple [cross-replay specs](../examples/causal-replay.md#cross-replay-at-a-leaf-boundary), run [replay_round.py](../scripts/replay_round.py) on a trusted [v1 ledger](diagnostic-round.md). For one check use `replay.py cross` directly.
+With an approved [v1 ledger](diagnostic-round.md), use one command to reconcile jobs, select the next action and run eligible [saved checks](../examples/causal-replay.md#cross-replay-at-a-leaf-boundary). For several independent ledgers see [batch replay](replay-batch.md).
 
 ```sh
-python scripts/replay_round.py --input diagnostic-round.json --state progress.json
+python scripts/replay_round.py --auto --input diagnostic-round.json --state progress.json
 ```
 
-```xml
 <offline_replay>
-  <inputs>Use a failed numerical acceptance report with comparable captures. Verify prior evidence and any required probe pilots. Resolve exact mismatches first. Use immutable local files.</inputs>
-  <plan>Set the round limit within the remaining case budget. Mark only approved offline rows with cross_replay. Test for a local-source signature, tracing upstream on mismatch. Use depends_on for prerequisites.</plan>
-  <evaluate>Run in ledger order or the selected cost order. Each calculation reserves a check and consumes zero accelerator seconds. Continue only on propagation within the matched-input noise band.</evaluate>
-  <review>Inspect the indicated row and its replay_report. Validate a candidate with an invariant or FP64. Resolve mixed effects, amplification, absent signal or invalid controls before proceeding.</review>
-  <stop>Respect manual, native, diagnostic-only, running and budget stops. Record the finding in diagnosis.json. Only original-workload verification can change acceptance.</stop>
+  <inputs>Keep immutable files. Verify comparability, prior evidence and required probes. Resolve exact mismatches first. Supply distinct self and native capture references per side.</inputs>
+  <plan>Within the remaining grant, mark approved offline rows with cross_replay. Use depends_on for prerequisites. Test for a local source and trace upstream on mismatch.</plan>
+  <evaluate>Only failed numerical acceptance can trigger computation. Reserve each check before execution. Continue on propagation within matched-input noise only. Reconcile running jobs first.</evaluate>
+  <review>Read the named replay_report. Test local candidates with FP64 or an invariant. Investigate amplification, mixed effects, absent signal or invalid controls before proceeding.</review>
+  <stop>Respect manual, native, diagnostic-only and budget stops. Record findings in diagnosis.json. Verify the original workload to change acceptance.</stop>
 </offline_replay>
-```
 
-Add these fields to an offline row with its own ID, question, fingerprint, planned phase and zero estimate.
+Add these fields to a planned offline check. Resolve evidence and specs from the ledger and arrays from the spec. Reused fingerprints require the same spec.
 
 ```json
 {"cross_replay":"block3/cross.json","on_match":"Check FP64","on_mismatch":"Trace upstream"}
 ```
 
-Resolve report and spec paths from the ledger and arrays from the spec. Use distinct self-replay and capture references for each side. Repeats with the same fingerprint must use the same spec. The tool only reads evidence and updates its own state. It never executes text from a ledger.
+| Returned mode | New work |
+|---|---|
+| `summary` | None. A fresh summary routes the ledger only. Reconcile jobs or handle the proposed action manually. |
+| `single` | One calculation. |
+| `chain` | `added` calculations, each selected after the previous result. |
 
-`recorded` lists new checks. A local candidate records `match`, propagation records `mismatch`. Either a local candidate or amplification pauses for `review`. Invalid inputs, failed self controls, absent signal and mixed effects record `inconclusive` and pause. An inconclusive row cannot unlock a dependent check.
+Follow `action` in all modes. A candidate records `match`, propagation records `mismatch`. Invalid, missing or mixed evidence records `inconclusive` and blocks dependents. Inspect `check_id` on review or `last_propagation` on a clean stop. `waiting` counts pending dependencies and budget stops. Use `diagnostic_round.py round` on progress for full details.
 
-Keep one state path per plan. Repeat the command to verify the plan, progress and consumed files before resuming. If no computation starts, no state is created. Reconcile an interrupted reservation before replanning. After review, preserve progress, start the revised ledger without `replay_session`, and carry forward finished charges exactly once. Give changed evidence a new fingerprint.
+Repeat the command with the same state per plan. It verifies progress, plan and consumed files. No computation means no new file. Reconcile interrupted reservations. For changed evidence or a revised plan, preserve prior state, carry charges once, remove `replay_session` from the new ledger and update affected fingerprints.
+
+Omit `--auto` for the original numerical-failure interface with new IDs and labels in `recorded`. For one known check outside a round use `replay.py cross` directly.

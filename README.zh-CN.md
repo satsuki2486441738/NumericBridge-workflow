@@ -68,7 +68,7 @@ python -B "$workflow/precision-compare/examples/compare_gradients.py"
 
 当前分支的 [Agent 续跑控制器](skills/precision-compare/references/automation.md#agent-continuation)可执行已绑定的计划、复验每次修复并按分支限制重试，也支持零模型调用的原生执行。[诊断工具](skills/precision-repair/SKILL.md#diagnose)可根据已有证据排列检查顺序，恢复输入一致的案例，并在记录检查结果时直接返回下一步。
 
-[离线诊断](skills/precision-repair/references/offline-replay.md)在同一进程内检查已保存的数组，沿误差传播路径向上游追踪，发现局部候选、对照不可靠或预算用尽时暂停。
+[离线诊断](skills/precision-repair/references/offline-replay.md)根据现有证据选择只读摘要、单次回放或沿上游连续回放，发现局部候选、对照不可靠或预算用尽时暂停。[独立案例](skills/precision-repair/references/replay-batch.md)可以共用一个进程，各自保留进度和预算。
 
 [自动修复](skills/precision-compare/references/repair-loop.md)在授权范围内试验候选配置并复验原工作负载。可选的[自适应排序](skills/precision-compare/references/repair-loop.md#adaptive-ranking)根据历史证据、实测验证耗时和剩余预算，决定何时在 CPU 上回放或请求已授权的模型选择候选。
 

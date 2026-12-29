@@ -68,7 +68,7 @@ Workflow accelerators (`v0.3.1`):
 
 In this checkout, [Agent continuation](skills/precision-compare/references/automation.md#agent-continuation) runs the bound plan, verifies each repair and tracks retry limits per branch. It also supports native-only runs with zero model calls. [Diagnosis](skills/precision-repair/SKILL.md#diagnose) can rank saved evidence, resume a matching case and return the next action with each recorded check.
 
-[Offline diagnosis](skills/precision-repair/references/offline-replay.md) checks saved arrays in one process, follows propagation upstream and pauses on a candidate, unreliable controls or budget limits.
+[Offline diagnosis](skills/precision-repair/references/offline-replay.md) chooses a read-only summary, a single replay or an upstream sequence from the current evidence. It pauses at candidates, unreliable controls and budget limits. [Independent cases](skills/precision-repair/references/replay-batch.md) can share one process with separate progress and budgets.
 
 [Bounded repair](skills/precision-compare/references/repair-loop.md) tests approved settings against the original workload. Optional [adaptive ranking](skills/precision-compare/references/repair-loop.md#adaptive-ranking) uses prior evidence, measured verification time and remaining budgets to decide when to run CPU replay or request candidate IDs from an authorized client.
 

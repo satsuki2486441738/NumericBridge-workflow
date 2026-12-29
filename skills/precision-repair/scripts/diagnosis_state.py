@@ -71,7 +71,6 @@ import json
 from pathlib import Path
 import re
 import sys
-from tempfile import NamedTemporaryFile
 
 LABELS = ('config_mismatch', 'config_corrected', 'replay_invalid', 'local_source_candidate',
           'propagation_candidate', 'amplification_supported', 'local_source_confirmed', 'primary_cause_confirmed',
@@ -140,21 +139,15 @@ def _read(path):
     return state
 
 
-def _write(path, state, *, create=False, compact=False):
-    path = Path(path)
-    style = dict(separators=(',', ':')) if compact else dict(indent=2)
-    data = json.dumps(state, ensure_ascii=False, allow_nan=False, **style) + '\n'
-    stream = NamedTemporaryFile(dir=path.parent, delete=False)
-    tmp = Path(stream.name)
-    try:
-        with stream:
-            stream.write(data.encode('utf-8'))
-        if create:
-            path.hardlink_to(tmp)  # publish complete bytes only if still absent
-        else:
-            tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+def _sibling(name):
+    # An installed skill must also work as an isolated script (-I).
+    spec = importlib.util.spec_from_file_location('nb_repair_' + name, Path(__file__).resolve().with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_write = _sibling('state_io').write
 
 
 def _hypothesis(state, hid):
@@ -231,11 +224,7 @@ def _start(args):
                 or verdict not in routes or acceptance.get('passed') is not False
                 or acceptance.get('route') != routes[verdict]):
             raise ValueError('start requires an unsuccessful v1 acceptance report with a matching route')
-    # The repair skill must work as an isolated script (-I) without Compare or sys.path edits.
-    spec = importlib.util.spec_from_file_location('nb_repair_triage', Path(__file__).resolve().with_name('triage.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    ranked = module.triage(acceptance or {}, reports, community)
+    ranked = _sibling('triage').triage(acceptance or {}, reports, community)
     return init(path, acceptance, ranked, args.case, args.max_checks, native_failure=native, inputs=inputs)
 
 

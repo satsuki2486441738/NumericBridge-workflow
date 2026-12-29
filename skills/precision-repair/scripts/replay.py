@@ -44,6 +44,7 @@ CLI exit: 0=report written, 2=input error.
 
 __all__ = ['cross_replay', 'perturbation', 'interventions']
 import argparse
+from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -68,49 +69,116 @@ def _array(ref, base):
     return np.load(path)
 
 
-def distance(u, v, mask=None):
-    """1 - mean per-token cosine over tokens with nonzero norm on both sides."""
+def _aliased(pair, base):
+    (a, left), (b, right) = (_source(ref, base) for ref in pair)
+    if not a.samefile(b):
+        return False
+    if not left or not right or left == right:
+        return True
+    # NpzFile gives a literal archive member priority over an implicit
+    # ".npy" suffix. Inspect the directory only for an ambiguous pair.
+    if left + '.npy' != right and right + '.npy' != left:
+        return False
+    from zipfile import ZipFile
+    with ZipFile(a) as archive:
+        names = set(archive.namelist())
+    return (left if left in names else left + '.npy') == (right if right in names else right + '.npy')
+
+
+def _vectors(value, mask):
     import numpy as np
-    u = np.asarray(u, dtype=np.float64)
-    v = np.asarray(v, dtype=np.float64)
-    if u.shape != v.shape:
-        raise ValueError(f'shape mismatch {u.shape} vs {v.shape}')
-    if not u.ndim or not u.size:
+    value = np.asarray(value, dtype=np.float64)
+    if not value.ndim or not value.size:
         raise ValueError('need at least one token')
-    u = u.reshape(1, -1) if u.ndim == 1 else u.reshape(u.shape[0], -1)
-    v = v.reshape(1, -1) if v.ndim == 1 else v.reshape(v.shape[0], -1)
+    shape = value.shape
+    value = value.reshape(1 if value.ndim == 1 else shape[0], -1)
     if mask is not None:
         mask = np.asarray(mask)
-        if mask.shape != (len(u),) or not ((mask == 0) | (mask == 1)).all() or not mask.any():
+        if mask.shape != (len(value),) or not ((mask == 0) | (mask == 1)).all() or not mask.any():
             raise ValueError('a binary mask must select tokens on the paired token axis')
-        mask = mask.astype(bool, copy=False)
-        u, v = u[mask], v[mask]
-    nu, nv = np.linalg.norm(u, axis=1), np.linalg.norm(v, axis=1)
-    if not np.isfinite(nu).all() or not np.isfinite(nv).all():
+        if not value.flags.c_contiguous or not mask.all():
+            value = value[mask.astype(bool, copy=False)]
+    norms = np.linalg.norm(value, axis=1)
+    if not np.isfinite(norms).all():
         raise ValueError('nonfinite replay norm')
-    if not np.array_equal(nu > 0, nv > 0):
+    return shape, value, norms
+
+
+def _distance(left, right):
+    import numpy as np
+    shape, u, nu = left
+    other, v, nv = right
+    if shape != other:
+        raise ValueError(f'shape mismatch {shape} vs {other}')
+    ok = nu > 0
+    if not np.array_equal(ok, nv > 0):
         raise ValueError('zero-norm token on only one side')
-    ok = (nu > 0) & (nv > 0)
     if not ok.any():
         raise ValueError('no tokens with nonzero norm on both sides')
     if np.array_equal(u, v):
         return 0.0
-    cos = np.clip((u[ok] * v[ok]).sum(axis=1) / (nu[ok] * nv[ok]), -1, 1)
+    # Boolean indexing always copies. Keep the original C-order reduction
+    # even when the inputs are views with different strides.
+    if not ok.all() or not u.flags.c_contiguous or not v.flags.c_contiguous:
+        u, v, nu, nv = u[ok], v[ok], nu[ok], nv[ok]
+    cos = np.clip((u * v).sum(axis=1) / (nu * nv), -1, 1)
     if not np.isfinite(cos).all():
         raise ValueError('nonfinite replay cosine')
     return float(max(0.0, 1.0 - cos.mean()))
 
 
-def cross_replay(spec, base='.', *, reader=None):
-    def get(ref):
-        return reader(ref) if reader else _array(ref, base)
+def distance(u, v, mask=None):
+    """1 - mean per-token cosine over tokens with nonzero norm on both sides."""
+    return _distance(_vectors(u, mask), _vectors(v, mask))
 
+
+def _reader(stack, base, verify):
+    """Use one open file per source for this check, including evidence verification."""
+    import numpy as np
+    sources, arrays = {}, {}
+
+    def read(ref):
+        if ref in arrays:
+            return arrays[ref]
+        path, key = _source(ref, base)
+        if path not in sources:
+            stream = stack.enter_context(path.open('rb'))
+            if verify:
+                verify(path, stream)
+                stream.seek(0)
+            loaded = np.load(stream, allow_pickle=False)
+            sources[path] = stack.enter_context(loaded) if hasattr(loaded, 'files') else loaded
+        data = sources[path]
+        if key and not hasattr(data, 'files'):
+            raise ValueError('member references require an NPZ archive')
+        arrays[ref] = data[key or data.files[0]] if hasattr(data, 'files') else data
+        return arrays[ref]
+
+    return read
+
+
+def cross_replay(spec, base='.', *, reader=None, verify=None):
+    with ExitStack() as stack:
+        return _cross_replay(spec, base, reader or _reader(stack, base, verify))
+
+
+def _cross_replay(spec, base, get):
     mask = get(spec['mask']) if spec.get('mask') else None
     k = spec.get('k', 3)
     if type(k) not in (float, int) or not math.isfinite(k) or k <= 0:
         raise ValueError('k must be finite and positive')
     o = {key: get(spec['outputs'][key]) for key in ('T(xT)', 'T(xI)', 'I(xT)', 'I(xI)')}
-    d = lambda a, b: distance(a, b, mask)
+    # The four output arrays remain alive for every S, P and C comparison.
+    # Bound prepared FP64 storage to 32 MiB. Larger cases stream pairs.
+    prepared = {}
+    if sum(a.size + (a.shape[0] if a.ndim else 0) for a in o.values()) * 8 <= 32 * 1024**2:
+        for a in o.values():
+            if id(a) not in prepared:
+                prepared[id(a)] = _vectors(a, mask)
+
+    def d(a, b):
+        return _distance(prepared.get(id(a)) or _vectors(a, mask), prepared.get(id(b)) or _vectors(b, mask))
+
     m = dict(S_T=d(o['T(xT)'], o['I(xT)']), S_I=d(o['T(xI)'], o['I(xI)']),
              P_T=d(o['T(xT)'], o['T(xI)']), P_I=d(o['I(xT)'], o['I(xI)']),
              C_natural=d(o['T(xT)'], o['I(xI)']))
@@ -120,11 +188,7 @@ def cross_replay(spec, base='.', *, reader=None):
     for side in ('T', 'I'):
         pair = (spec.get('self') or {}).get(side)
         m['R_' + side] = None
-        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-            missing.append(side)
-            continue
-        (a, key_a), (b, key_b) = (_source(ref, base) for ref in pair)
-        if a.samefile(b) and (not key_a or not key_b or key_a == key_b):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or _aliased(pair, base):
             missing.append(side)
             continue
         own, captured = get(pair[0]), get(pair[1])

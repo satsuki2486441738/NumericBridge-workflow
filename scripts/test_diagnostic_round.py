@@ -122,6 +122,21 @@ replay = import_module('skills.precision-repair.scripts.replay')
 
 
 class OfflineControlTests(unittest.TestCase):
+    def test_distance_preserves_strided_masked_and_paired_zero_rows(self):
+        import numpy as np
+        rng = np.random.default_rng(153)
+        a, b = rng.normal(size=(2, 8, 19))
+        a[1] = b[1] = 0
+        a[4] = np.nan
+        for x, y in ((a, b), (np.asfortranarray(a), b), (a[:, ::-1], b[:, ::-1])):
+            mask = np.arange(len(a)) != 4
+            left, right = x[mask], y[mask]
+            nu, nv = (np.linalg.norm(v, axis=1) for v in (left, right))
+            ok = nu > 0
+            cosine = (left[ok] * right[ok]).sum(axis=1) / (nu[ok] * nv[ok])
+            expected = float(1 - np.clip(cosine, -1, 1).mean())
+            self.assertEqual(replay.distance(x, y, mask), expected)
+
     def test_identical_vectors_have_zero_distance_even_with_irrational_norms(self):
         import numpy as np
         a = np.asarray([[1., 2.]])
@@ -286,6 +301,45 @@ class ReplayRoundTests(unittest.TestCase):
         self.assertEqual(self.invoke()['reason'], 'local_source_candidate')
         self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'propagation_candidate')
 
+    def test_npz_member_alias_cannot_be_its_own_capture(self):
+        # NumPy accepts a member with or without its .npy suffix.
+        for pair in (['operands.npz:x', './operands.npz:x.npy'],
+                     ['operands.npz:x.npy', 'operands.npz:x']):
+            self.spec['self']['T'] = pair
+            self.write('up.json', self.spec)
+            with self.subTest(pair=pair):
+                self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'replay_invalid')
+                result = self.invoke()
+                self.assertEqual((result['reason'], result['budget']['checks_finished']), ('replay_invalid', 1))
+                self.state.unlink()
+
+    def test_distinct_npz_keys_with_literal_suffix_and_inventory_colons(self):
+        import numpy as np
+        key = 'm:forward:0.npy'
+        np.savez(self.root / 'saved.npz', **{key: np.eye(2), 'other': np.eye(2)})
+        self.spec['self']['T'] = ['saved.npz:' + key, 'saved.npz:other']
+        self.write('up.json', self.spec)
+        self.assertEqual(self.invoke()['reason'], 'local_source_candidate')
+        self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'propagation_candidate')
+        self.spec['self']['T'][1] = 'saved.npz:' + key + '.npy'
+        self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'replay_invalid')
+        np.savez(self.root / 'saved.npz', **{'x': np.eye(2), 'x.npy': np.eye(2)})
+        self.spec['self']['T'] = ['saved.npz:x.npy', 'saved.npz:x.npy.npy']
+        self.assertEqual(replay.cross_replay(self.spec, self.root)['label'], 'propagation_candidate')
+
+    def test_direct_replay_opens_a_source_once_per_check(self):
+        from unittest.mock import patch
+        import numpy as np
+        with patch.object(np, 'load', wraps=np.load) as load:
+            before = replay.cross_replay(self.spec, self.root)
+            self.assertEqual(load.call_count, 1)
+            self.assertTrue(load.call_args.args[0].closed)
+            with np.load(self.root / 'operands.npz') as archive:
+                values = dict(archive)
+            np.savez(self.root / 'operands.npz', **(values | dict(stock_a=-values['stock_a'])))
+            after = replay.cross_replay(self.spec, self.root)
+        self.assertEqual((before['label'], after['label']), ('propagation_candidate', 'replay_invalid'))
+
     def test_never_reuses_changed_inputs_or_edited_results(self):
         self.invoke()
         before = self.state.read_bytes()
@@ -394,6 +448,165 @@ class ReplayRoundTests(unittest.TestCase):
             self.write('acceptance.json', self.acceptance | update)
             self.invoke(code=2)
             self.assertFalse(self.state.exists())
+
+    def auto(self, *, batch=False, code=0, no_site=False):
+        script = Path(rounds.__file__).with_name('replay_round.py')
+        args = ['--batch', 'cases.json'] if batch else ['--auto', '--input', 'round.json', '--state', self.state.name]
+        run = subprocess.run([sys.executable, '-IBS' if no_site else '-IB', str(script), *args],
+                             cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, code, run.stderr or run.stdout)
+        return json.loads(run.stdout)
+
+    def test_auto_summary_without_arrays_or_site_packages(self):
+        active = check('active', 'native', estimate=4, phase='running', job_receipt='job.json')
+        for doc in [ledger(active, self.up), ledger(check('manual'), self.up), ledger(self.up, count=0),
+                    ledger(check('native', 'native', estimate=2), self.up),
+                    ledger(self.up) | dict(trigger=dict(verdict='noise_limited', evidence='noise.json')),
+                    ledger() | dict(trigger=dict(kind='native_failure', evidence='a', reproduction='b'))]:
+            self.write('round.json', doc)
+            result = self.auto(no_site=True)
+            expected = rounds.next_action(doc)
+            self.assertEqual(result['mode'], 'summary')
+            for key in ('action', 'original_verdict', 'budget', 'check_id', 'jobs', 'independent_check', 'trigger'):
+                self.assertEqual(result.get(key), expected.get(key))
+            self.assertFalse(self.state.exists())
+
+    def test_auto_does_not_guess_length_or_read_unreached_inputs(self):
+        (self.root / 'up.json').unlink()
+        self.write('round.json', ledger(self.leaf | dict(depends_on=[]), self.up))
+        result = self.auto()
+        self.assertEqual((result['mode'], result['check_id'], result['reason']),
+                         ('single', 'leaf', 'local_source_candidate'))
+        self.assertNotIn('recorded', result)
+        state = self.state.read_bytes()
+        self.assertEqual(json.loads(state)['checks'][1]['phase'], 'planned')
+        self.assertEqual(self.auto(no_site=True), result | dict(mode='summary'))
+        self.assertEqual(self.state.read_bytes(), state)
+        self.write('leaf.json', {})
+        self.assertIn('changed', self.auto(code=2)['reason'])
+        self.assertEqual(self.state.read_bytes(), state)
+
+    def test_auto_single_honors_remaining_budget_and_cost_selection(self):
+        native = check('native', 'native', estimate=5)
+        plan = ledger(native, self.up, self.leaf, count=3) | dict(selection='least_accelerator',
+                                                               prior_checks=2, prior_accelerator_seconds=4)
+        self.write('round.json', plan)
+        result = self.auto()
+        self.assertEqual((result['mode'], result['action']), ('single', 'summarize'))
+        self.assertEqual(result['waiting'], dict(budget=2))
+        self.assertEqual(result['last_propagation'], 'up')
+        state = json.loads(self.state.read_bytes())
+        self.assertEqual(result['budget'], rounds.next_action(state)['budget'])
+        self.assertEqual([r['phase'] for r in state['checks']], ['planned', 'finished', 'planned'])
+
+    def test_auto_chain_preserves_reuse_and_detailed_blockers(self):
+        tap = check('pilot', 'probe', phase='finished', estimate=1, actual_accelerator_seconds=1,
+                    evidence=['tap.json'], outcome='match', probe_control=probe(tapped='different'))
+        alias = self.up | dict(id='reuse')
+        self.write('round.json', ledger(tap, check('bad', depends_on=['pilot']), self.up, alias,
+                                        self.leaf | dict(depends_on=['reuse']), check('held', phase='blocked',
+                                        blocker='access', detail='remote unavailable')))
+        result = self.auto()
+        self.assertEqual((result['mode'], result['added'], result['reason']), ('chain', 2, 'local_source_candidate'))
+        self.assertEqual(result['unusable'][0]['reasons'], ['endpoint_changed'])
+        full = rounds.summary(rounds.next_action(json.loads(self.state.read_bytes())))
+        for field in ('budget', 'reused', 'deferred', 'unusable', 'original_verdict', 'action', 'check_id', 'next'):
+            self.assertEqual(result[field], full[field])
+
+    def test_auto_invalid_gate_and_ambiguous_plan_never_spend(self):
+        for plan in [self.plan | dict(replay_session={}), ledger(self.up | dict(kind='native', resource='cpu')),
+                     ledger(self.up, self.up | dict(id='copy', cross_replay='other.json'))]:
+            self.write('round.json', plan)
+            self.assertEqual(self.auto(code=2)['status'], 'invalid')
+            self.assertFalse(self.state.exists())
+        self.write('round.json', self.plan)
+        self.write('acceptance.json', self.acceptance | dict(exact=[dict(result='fail')]))
+        self.assertEqual(self.auto(code=2)['status'], 'invalid')
+        self.assertFalse(self.state.exists())
+
+    def test_auto_reconciles_legacy_controls_before_reuse(self):
+        from unittest.mock import patch
+        runner = import_module('skills.precision-repair.scripts.replay_round')
+        for second in ('operands.npz:stock_a', 'operands.npz:x.npy'):
+            self.spec['self']['T'][1] = second
+            self.write('up.json', self.spec)
+            with patch.object(runner._sibling('replay'), '_aliased', return_value=False):
+                runner.run(self.root / 'round.json', self.state)
+            old = json.loads(self.state.read_bytes())
+            del old['replay_session']['member_check']
+            runner._save(self.state, old)
+            before = self.state.read_bytes()
+            if second.endswith('.npy'):
+                self.assertIn('aliased legacy', self.auto(code=2)['reason'])
+            else:
+                self.assertEqual(self.auto(no_site=True)['mode'], 'summary')
+            self.assertEqual(self.state.read_bytes(), before)
+            self.state.unlink()
+
+    def test_auto_checks_dependencies_before_reserving_and_skips_duplicate_planning(self):
+        from unittest.mock import patch
+        runner = import_module('skills.precision-repair.scripts.replay_round')
+        with patch.dict(sys.modules, {'numpy': None}), self.assertRaises(ImportError):
+            runner.run(self.root / 'round.json', self.state, auto=True)
+        self.assertFalse(self.state.exists())
+        with patch.object(runner.rounds, 'next_action', wraps=runner.rounds.next_action) as decide, \
+                patch.object(runner, '_save', wraps=runner._save) as save:
+            result = runner.run(self.root / 'round.json', self.state, auto=True)
+        self.assertEqual(result['added'], 2)
+        self.assertEqual((decide.call_count, save.call_count), (3, 3))
+
+    def test_auto_checkpoint_precedes_each_check_including_interrupted_continuation(self):
+        from unittest.mock import patch
+        runner = import_module('skills.precision-repair.scripts.replay_round')
+        seen = []
+        cross = runner._cross
+
+        def interrupt(*args):
+            snapshot = json.loads(self.state.read_bytes())
+            seen.append([c['phase'] for c in snapshot['checks']])
+            if len(seen) == 2:
+                raise KeyboardInterrupt
+            return cross(*args)
+
+        with patch.object(runner, '_cross', side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            runner.run(self.root / 'round.json', self.state, auto=True)
+        self.assertEqual(seen, [['running', 'planned', 'planned'], ['finished', 'running', 'planned']])
+        before = self.state.read_bytes()
+        result = self.auto(no_site=True)
+        self.assertEqual((result['action'], result['jobs'][0]['id']), ('reconcile_running', 'leaf'))
+        self.assertEqual(result['budget']['checks_finished'], 1)
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_batch_validates_identity_before_any_calculation(self):
+        (self.root / 'link.json').hardlink_to(self.root / 'round.json')
+        self.write('other.json', ledger(self.up))
+        a = dict(id='a', input='round.json', state='progress.json')
+        b = dict(id='b', input='other.json', state='other-progress.json')
+        for change in (dict(id='a'), dict(input='link.json'), dict(state='./progress.json'),
+                       dict(state='round.json'), dict(state='cases.json'), dict(state='')):
+            with self.subTest(change=change):
+                self.write('cases.json', dict(schema_version=1, cases=[a, b | change]))
+                self.assertEqual(self.auto(batch=True, code=2)['status'], 'invalid')
+                self.assertFalse(self.state.exists())
+
+    def test_batch_isolates_invalid_inputs_and_resumes_independent_ledgers(self):
+        self.write('limited.json', ledger(self.up, self.leaf, count=1))
+        self.write('bad.json', ledger(self.up) | dict(check_limit=-1))
+        cases = [dict(id=name, input=name + '.json', state=name + '-state.json')
+                 for name in ('limited', 'bad', 'round')]
+        self.write('cases.json', dict(schema_version=1, cases=cases))
+        results = self.auto(batch=True, code=2)['cases']
+        self.assertEqual(results['bad']['status'], 'invalid')
+        self.assertFalse((self.root / 'bad-state.json').exists())
+        self.assertEqual((results['limited']['mode'], results['round']['mode']), ('single', 'chain'))
+        self.assertEqual(results['limited']['budget']['checks_finished'], 1)
+        self.assertEqual(results['round']['budget']['checks_finished'], 2)
+        before = {p: p.read_bytes() for p in self.root.glob('*-state.json')}
+        again = self.auto(batch=True, code=2, no_site=True)['cases']
+        for name in ('limited', 'round'):
+            self.assertEqual(again[name]['mode'], 'summary')
+            self.assertEqual(again[name]['budget'], results[name]['budget'])
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
 
 
 class DiagnosisCommandTests(unittest.TestCase):
