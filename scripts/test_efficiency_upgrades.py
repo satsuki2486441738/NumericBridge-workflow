@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,12 +13,30 @@ sys.path.insert(0, str(ROOT / 'skills' / 'precision-compare' / 'scripts' / 'adap
 from tools.bootstrap_case import bootstrap_case  # noqa: E402
 from tools.case_state import summarize_telemetry, validate as validate_state  # noqa: E402
 from tools.check_env_parity import check_parity  # noqa: E402
-from tools.record_run import extract_error_excerpt  # noqa: E402
+from tools.record_run import extract_error_excerpt, record_run  # noqa: E402
 import diffusion_capture  # noqa: E402
 import vllm_capture  # noqa: E402
 
 
 class EfficiencyUpgradesTests(unittest.TestCase):
+    def test_exit_notifications_preserve_codes_and_timeout_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name, code, timeout, expected in [
+                    ('quick', 'pass', 5, ('completed', 0)),
+                    ('reject', 'raise SystemExit(3)', 5, ('failed', 3)),
+                    ('slow', 'import time; time.sleep(10)', .1, ('timed_out', 124))]:
+                folder, cmd = record_run(directory, 'compare', name, timeout, [sys.executable, '-IB', '-c', code])
+                self.assertEqual((cmd['status'], cmd['returncode']), expected)
+                self.assertIsNotNone(cmd['child_returncode'])
+                self.assertEqual(json.loads((folder / 'command.json').read_text()), cmd)
+
+    def test_exit_notification_fallback_on_unavailable_kernel(self):
+        with tempfile.TemporaryDirectory() as directory, patch(
+                'tools.record_run.os.pidfd_open', create=True, side_effect=PermissionError) as denied:
+            _, cmd = record_run(directory, 'compare', 'fallback', 5, [sys.executable, '-IB', '-c', 'print(10)'])
+            denied.assert_called_once_with(cmd['child_pid'])
+            self.assertEqual((cmd['status'], cmd['child_returncode']), ('completed', 0))
+
     def test_installed_bootstrap_points_to_real_recipes_and_unbound_stages(self):
         import subprocess
         from scripts.install import install_skills

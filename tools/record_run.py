@@ -33,6 +33,7 @@ On timeout/interruption the POSIX process group gets SIGTERM, then SIGKILL after
 __all__ = ['record_run', 'summarize_run', 'classify_failure', 'extract_error_excerpt']
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -40,6 +41,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -54,6 +56,36 @@ def _write_record(folder, record):
     temporary = folder / 'command.json.tmp'
     temporary.write_text(json.dumps(record, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     temporary.replace(folder / 'command.json')
+
+
+def _wait(process, timeout):
+    """Wake on child exit where possible. Keep Popen responsible for reaping."""
+    deadline = time.monotonic() + timeout
+
+    def left():
+        return max(0, deadline - time.monotonic())
+
+    # Timed Popen.wait on e.g. CPython 3.12 POSIX polls with sleeps of up to
+    # 50 ms. A sequence of short stages pays that delay on every launch.
+    try:
+        if hasattr(os, 'pidfd_open'):
+            fd = os.pidfd_open(process.pid)
+            try:
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                poll.poll(math.ceil(left() * 1000))
+            finally:
+                os.close(fd)
+        elif hasattr(select, 'KQ_NOTE_EXIT'):
+            with closing(select.kqueue()) as queue:
+                event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+                                      flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      fflags=select.KQ_NOTE_EXIT)
+                queue.control([event], 1, left())
+    except (OSError, OverflowError):
+        # Unsupported kernel, denied registration, or an already exited child.
+        pass
+    return process.wait(timeout=left())
 
 
 def _terminate(process):
@@ -159,7 +191,7 @@ def record_run(output_root, side, task, timeout, argv, cwd=None, execution=None)
             record['child_pid'] = process.pid
             _write_record(folder, record)
             try:
-                raw_code = process.wait(timeout=timeout)
+                raw_code = _wait(process, timeout)
                 record.update(status='completed' if raw_code == 0 else 'failed',
                               returncode=raw_code if raw_code >= 0 else 128 - raw_code)
             except subprocess.TimeoutExpired:
