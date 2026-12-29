@@ -22,6 +22,8 @@ CPU reference (`card-cpu` dispatch or `workflow.py init --mode cpu-ref` /
      `TRL`, `Accelerate`) or when the task specifically evaluates that engine's
      CPU backend.
 
+For bootstrap, give the accelerator stack as `--framework`. Use `--framework-b` for an explicit B stack or CPU reference label. A plain CPU role uses the target's planned backend if its collection method is known. Resolve unknown names before capture. An explicit CPU precision must agree across the label, side ID and `--cpu-dtype`.
+
 ## Plan RAM and precision before loading weights
 
 Run the standard planner before initializing or loading a model on CPU:

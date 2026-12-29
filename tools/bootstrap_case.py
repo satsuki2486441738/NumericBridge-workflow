@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from tools.case_state import template as state_template, validate as validate_state
 from tools.cpu_reference import plan_cpu_reference
-from tools.recipe_lookup import COMPARE_DIR, framework_key, hardware_family, lookup_pair
+from tools.recipe_lookup import COMPARE_DIR, cpu_stack, framework_key, hardware_family, lookup_pair
 from tools.workflow import init_plan, unbound_stages
 
 _ADAPTER_DIR = COMPARE_DIR / 'scripts' / 'adapters'
@@ -58,24 +58,27 @@ def _save_case(root, documents):
         raise
 
 
-def _cpu_plan(mode, sides, cpu_dtype, hardware_b, **kwargs):
+def _cpu_plan(mode, sides, cpu_dtype, hardware_b, framework_b, **kwargs):
     if mode == 'paired':
         return None
     if hardware_b and hardware_family(hardware_b) != 'cpu':
         raise ValueError('CPU reference requires CPU hardware on side B')
     pins = {s[4:] for s in sides if s in ('cpu-fp32', 'cpu-fp64')}
+    ref, declared = cpu_stack(framework_b) if framework_b else (None, None)
+    if declared:
+        pins.add(declared)
     if mode == 'cpu-fp64':
         pins.add('fp64')
     if cpu_dtype is not None:
         pins.add(cpu_dtype)
     if len(pins) > 1:
         raise ValueError('conflicting CPU precision in mode, side ID and cpu_dtype')
-    return plan_cpu_reference(requested_dtype=next(iter(pins), 'auto'), **kwargs)
+    return plan_cpu_reference(requested_dtype=next(iter(pins), 'auto'), reference_framework=ref, **kwargs)
 
 
 def _expected_distributions(query, cpu):
-    fw = framework_key(query['framework'], query['hardware_family'])
-    if cpu and not cpu['same_framework_on_cpu'] and fw not in ('torch', 'pytorch', 'transformers', 'diffusers'):
+    fw = framework_key(query.get('resolved_backend', query['framework']), query['hardware_family'])
+    if cpu and not cpu['same_framework_on_cpu'] and not cpu['reference_framework']:
         if cpu['backend'] == 'diffusers-eager-cpu':
             return {'diffusers'}
         if cpu['backend'].startswith('pytorch-'):
@@ -197,8 +200,7 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     frameworks = dict(side_a=framework, side_b=framework_b if framework_b is not None else framework)
     if any(not isinstance(fw, str) or not fw.strip() for fw in frameworks.values()):
         raise ValueError('both frameworks must be non-empty')
-    ref = framework_key(framework_b, 'cpu') if framework_b else None
-    cpu_plan = _cpu_plan(mode, sides, cpu_dtype, hardware_b, framework=framework, reference_framework=ref,
+    cpu_plan = _cpu_plan(mode, sides, cpu_dtype, hardware_b, framework_b, framework=framework,
                          task=task, profile=profile, param_count=param_count,
                          checkpoint_bytes=checkpoint_bytes, host_ram_bytes=host_ram_bytes)
     plan = init_plan(task, sides, dtype=dtype, mode=mode, profile=profile,
@@ -208,7 +210,8 @@ def bootstrap_case(case_dir, *, model, framework, task='inference', sides,
     hardware = dict(side_a=hardware_a or a, side_b=hardware_b or ('CPU' if cpu_plan else b))
     if cpu_plan and hardware_family(hardware['side_a']) == 'cpu':
         raise ValueError('CPU reference requires an accelerator target')
-    recipes = lookup_pair(hardware=hardware, frameworks=frameworks, task=recipe_task, profile=profile)
+    recipes = lookup_pair(hardware=hardware, frameworks=frameworks, task=recipe_task, profile=profile,
+                          reference_backend=cpu_plan['backend'] if cpu_plan else None)
     parity = _reuse_parity((parity_a, parity_b), recipes, cpu_plan)
     steps = _next_steps(parity, recipes, cpu_plan)
     now = datetime.now(timezone.utc).isoformat()

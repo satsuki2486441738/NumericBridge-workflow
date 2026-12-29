@@ -474,6 +474,44 @@ class BootstrapRoutingTests(unittest.TestCase):
         self.assertEqual(training['recipes']['side_a'], ['diffusion-training-all'])
         self.assertFalse(any(training['adapters'].values()))
 
+    def test_explicit_cpu_role_uses_plan_without_losing_request(self):
+        result = self.create(framework_b='CPU reference (FP32)', host_ram_bytes=128 * 1024**3)
+        self.assertEqual(result['cpu_dtype'], 'fp32')
+        self.assertEqual(result['recipes']['side_b'], ['rl-replay-cpu'])
+        lookup = self.read('recipe-lookup.json')['side_b']
+        self.assertEqual(lookup['query']['framework'], 'CPU reference (FP32)')
+        self.assertEqual(lookup['query']['resolved_backend'], result['cpu_backend'])
+        self.assertEqual(self.read('request.json')['frameworks']['side_b'], 'CPU reference (FP32)')
+        self.case = self.root / 'diffusion'
+        result = self.create(task='diffusion', framework='Diffusers', framework_b='cpu-fp64')
+        self.assertEqual(result['cpu_dtype'], 'fp64')
+        self.assertEqual(result['recipes']['side_b'], ['diffusion-generation-all'])
+        self.assertTrue(result['adapters']['side_b'].endswith('diffusion_capture.py'))
+
+    def test_cpu_role_never_overrides_named_stack_or_precision(self):
+        for fw in ['CPU FP32', 'PyTorch eager (CPU FP32)']:
+            with self.subTest(fw=fw), self.assertRaisesRegex(ValueError, 'precision'):
+                self.create(framework_b=fw, cpu_dtype='fp64')
+        self.assertFalse(self.case.exists())
+        result = self.create(framework_b='PyTorch eager (CPU)')
+        self.assertEqual(result['recipes']['side_b'], ['rl-replay-cpu'])
+        self.assertNotIn('resolved_backend', self.read('recipe-lookup.json')['side_b']['query'])
+        self.case = self.root / 'custom'
+        result = self.create(framework_b='custom torch CPU wrapper')
+        self.assertFalse(result['recipes']['side_b'])
+        self.assertIn('custom_recipe', result['next'])
+        self.assertIsNone(result['adapters']['side_b'])
+        self.case = self.root / 'mismatch'
+        with self.assertRaisesRegex(ValueError, 'framework'):
+            self.create(framework_b='custom torch CPU wrapper', parity_a=self.write('a', bundle('cann', 'verl')),
+                        parity_b=self.write('b', bundle('cpu', 'torch', '2.8.0')))
+
+    def test_no_auto_match_on_custom_native_stack_or_unplanned_cpu_role(self):
+        result = self.create(framework='unknown-native', framework_b='CPU reference')
+        self.assertFalse(result['recipes']['side_b'])
+        self.assertFalse(lookup_recipe(hardware='CPU', framework='CPU reference', task='rl')['matched'])
+        self.assertFalse(lookup_recipe(hardware='NVIDIA H100', framework='PyTorch eager CPU', task='inference')['matched'])
+
 
 def evidence(side, source='online', rewards=(1, 0), valid=(1, 1), grad=0.5):
     group = dict(id='p', rewards=list(rewards), valid_actions=list(valid))

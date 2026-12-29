@@ -8,7 +8,7 @@ Requires: Standard library only.
 CLI: python tools/recipe_lookup.py --hardware "CPU" --task inference --framework vLLM
 """
 
-__all__ = ['lookup_recipe', 'lookup_pair', 'hardware_family', 'framework_key']
+__all__ = ['lookup_recipe', 'lookup_pair', 'hardware_family', 'framework_key', 'cpu_stack']
 import argparse
 import json
 from pathlib import Path
@@ -31,16 +31,27 @@ def _norm(value):
     return str(value or '').strip().lower().replace(' ', '-').replace('_', '-')
 
 
-def framework_key(framework, family):
-    """Recognize named CPU backends and device qualifiers only on CPU."""
+def cpu_stack(framework):
+    """Separate an explicit CPU role from a named engine. Preserve unrecognized labels."""
     key = _norm(framework)
+    words = [w for w in re.split(r'[-()/]+', key) if w]
+    if 'cpu' not in words:
+        return key, None
+    names = [w for w in words if w not in ('cpu', 'eager', 'ref', 'reference', 'fp32', 'fp64', 'float32', 'float64')]
+    if names == ['pytorch', 'transformers']:
+        names = ['transformers']
+    if names and (len(names) != 1 or names[0] not in ('torch', 'pytorch', 'transformers', 'diffusers', 'trl')):
+        return key, None
+    pins = {w.replace('float', 'fp') for w in words if w in ('fp32', 'fp64', 'float32', 'float64')}
+    if len(pins) > 1:
+        raise ValueError('conflicting CPU precision in reference stack')
+    return (names[0] if names else None), next(iter(pins), None)
+
+
+def framework_key(framework, family):
     if family == 'cpu':
-        key = {'pytorch-eager-cpu': 'pytorch', 'pytorch-transformers-eager-cpu': 'transformers',
-               'diffusers-eager-cpu': 'diffusers'}.get(key, key)
-        for suffix in ('-cpu', '-(cpu)'):
-            if key.endswith(suffix) and key[:-len(suffix)] in ('torch', 'pytorch', 'transformers', 'diffusers', 'trl'):
-                return key[:-len(suffix)]
-    return key
+        return cpu_stack(framework)[0] or _norm(framework)
+    return _norm(framework)
 
 
 def hardware_family(hardware):
@@ -98,11 +109,20 @@ def lookup_recipe(*, hardware, task, framework, profile=None, recipes_dir=RECIPE
     return _lookup(_load_index(recipes_dir), recipes_dir, hardware, task, framework, profile)
 
 
-def lookup_pair(*, hardware, frameworks, task, profile, recipes_dir=RECIPES_DIR):
+def lookup_pair(*, hardware, frameworks, task, profile, recipes_dir=RECIPES_DIR, reference_backend=None):
     """Resolve A and B from one index snapshot without caching mutable files across cases."""
     index = _load_index(recipes_dir)
-    return {side: _lookup(index, recipes_dir, hardware[side], task, frameworks[side], profile)
-            for side in ('side_a', 'side_b')}
+    result = {side: _lookup(index, recipes_dir, hardware[side], task, frameworks[side], profile)
+              for side in ('side_a', 'side_b')}
+    # A reference role has no framework of its own. Only resolve it using a
+    # supported target and an actual CPU plan. A named request always wins.
+    b = result['side_b']
+    if (reference_backend and b['query']['hardware_family'] == 'cpu' and result['side_a']['matched']
+            and cpu_stack(frameworks['side_b'])[0] is None):
+        planned = _lookup(index, recipes_dir, hardware['side_b'], task, reference_backend, profile)
+        planned['query'] = dict(b['query'], resolved_backend=reference_backend)
+        result['side_b'] = planned
+    return result
 
 
 def main(argv=None):
