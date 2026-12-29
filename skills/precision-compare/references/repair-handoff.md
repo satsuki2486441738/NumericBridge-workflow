@@ -24,6 +24,10 @@ If the selected hypothesis is the current check, put your **verified** finding i
 
 The search saves the updated diagnosis once as `SEARCH/finding.json`. Predictions, proposals and triage alone cannot establish the mismatch. Use [optional ranking](repair-ranking.md) only for declared effects or approved adapters.
 
+## Recover a stale baseline
+
+If a stage needs execution, inspect `python -B -m tools.workflow status --plan PLAN --workspace BASE --summary` in the pinned environment. Restore matching inputs and runtime when possible. Reconcile pending owners first. If a new stock comparison is authorized, preserve the old receipts and cumulative spend, rerun affected stages on a working copy and bind a fresh diagnosis to the new failed gate. Reconcile any earlier search charges before proceeding.
+
 ## Follow the compact result
 
 | Status | Action |

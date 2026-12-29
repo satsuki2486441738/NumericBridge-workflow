@@ -1,41 +1,36 @@
-# Stage playbook: Diagnosis, Repair, and Operator Optimization
+# Diagnosis, repair and operator optimization
 
-Load this playbook only after acceptance fails, a native failure reproduces, or a named defect/localized operator enters optimization.
+Enter on failed acceptance, a reproduced native fault, a named defect or a localized operator.
 
 ## Diagnose a difference
 
-Methods: [triage](../../precision-repair/SKILL.md#diagnose), [diagnostic rounds](../../precision-repair/references/diagnostic-round.md), [layerwise](../../precision-compare/references/layerwise.md).
+[Start or resume diagnosis](../../precision-repair/SKILL.md#diagnose). Check parity and locate the first difference. Screen coarse [boundaries](../../precision-compare/references/layerwise.md) with `capture_boundaries.py` and `localize.py` before capturing selected children. For a ready [ledger](../../precision-repair/references/diagnostic-round.md), use [replay_round.py --auto](../../precision-repair/references/offline-replay.md) to reconcile jobs and budget and run approved offline checks. Plan only with `diagnostic_round.py round --summary`.
 
-- Check setup parity and the first difference. For a ready ledger, [route approved offline checks](../../precision-repair/references/offline-replay.md) with `replay_round.py --auto`. This reconciles jobs and budget. For planning alone use `diagnostic_round.py round --summary`.
-- **Narrow layerwise captures hierarchically**: screen coarse block boundaries (`capture_boundaries.py` + `localize.py`) before dumping fine-grained child modules (never dump every layer on the first pass).
-- Only valid, decisive results unlock `depends_on`; verify probes against native controls. Record findings, blockers, and hypotheses in `diagnosis.json` and render `issues.md` (`diagnosis_state.py render --state diagnosis.json --output issues.md`, distinguishing workarounds from original-path fixes).
-- Route using the action returned by `diagnosis_state.py start`, `record --next` or `next`: `recompare` → `comparison`, `check`/`refine` → cheapest decisive check, `repair` → `repair`, `stop` → `delivery`. Route a localized operator judged with `operator_verdict.py` to `operator_optimization` per the entry gate below.
+Verify probes against native controls. Only decisive valid results unlock `depends_on`. Keep hypotheses, findings and blockers in `diagnosis.json`. Follow `start`, `record --next` or `next`.
+
+<route>
+  <check>Use the cheapest decisive check for check or refine.</check>
+  <recompare>Correct setup and return to comparison.</recompare>
+  <repair>Verify the confirmed cause within scope. For a prepared local setting use the handoff below.</repair>
+  <stop>Render issues.md distinguishing workarounds from original-path fixes. Audit before delivery.</stop>
+</route>
 
 ## Upstream status check (on confirmed library defect)
 
-- Run `upstream_status.py` in a local clone: check merged `main`, latest release, and the pinned ref. Inspect the PR template at the resolved target commit, not at a PR ref.
-- **Already tracked by an open upstream PR** (from `search_community` `known_defects.upstream_prs` or verified open upstream PR covering the exact same defect & code path): still reproduce and validate the fix on the new hardware pair as supporting cross-hardware evidence, then record `decision=record_only` with `reason=existing_upstream_pr`, `--existing-pr URL` (and `--existing-case CASE_ID` if linked) instead of drafting a duplicate `upstream_pr_draft`. Draft a new PR only when the root cause, touched code path, or uncovered scope is genuinely distinct.
-- **Fixed on `main` but present on pin**: prefer upgrade and default to `decision=record_only` (`reason=fixed_upstream_no_target`) with `contribution_decision={"decision":"fixed_upstream","fixed_in":"...","reason":"..."}`. Only create a `backport_draft` / `PatchCandidate` when `upstream_status.py` confirms an active maintained release branch (`ref_kind="branch"`, `pr_target_eligible=true` — never a version tag like `v0.15.0`, invented `community-*-backport` branch, or frozen historical branch) AND an explicit `upgrade_blocker` prevents upgrading.
-- **Present on `main` and untracked**: draft against `main`.
+Run `upstream_status.py` in a local clone on merged main, latest release and pin. Follow the [decision matrix](../../precision-repair/references/stage-decisions.md#ownership--decision-matrix). Verify any matching open PR on this hardware pair and attach evidence without duplicating it. Draft untracked defects on main. Prefer upgrade for merged fixes. Backport only to a verified active release branch with a documented upgrade blocker.
 
 ## Repair and verify
 
-Method: [repair and verification](../../precision-repair/SKILL.md#patch-and-verify).
+For one authorized local setting [run a prepared plan](../../precision-compare/references/repair-handoff.md). Otherwise [verify the smallest fix](../../precision-repair/references/stage-patch-verify.md). Reuse single-change evidence before combinations. Return to `comparison` on the original workload under the frozen criterion, reusing unaffected valid captures. Preserve baseline, focused and retest evidence separately. Reopen `diagnosis` on failure if an untried in-scope check could change the decision.
 
-- Verify the smallest focused fix using `focused_verify.py` (`record_run` red/green receipt) and reuse single-change results before testing combinations.
-- For one authorized local setting, [run the prepared repair](../../precision-compare/references/repair-handoff.md) on the failed workspace. Review the candidate, focused evidence, original retest and residuals before audit.
-- When `acceptance_restored`: set `delivery.execution_mode` to `patched` (requiring `focused_report`) or `operator_policy` (requiring `delivery.operator_optimization` validated with `operator_optimization.py` against `operator_verdict.py`; note `diagnosis_state.py decide --ownership numerical_policy` also requires `--operator-verdict`). Never close a `library_defect` still present upstream with `record_only`.
-- When a candidate is fit for original-workload verification, return to `comparison` under the frozen original workload and criterion (reusing unaffected valid captures). Keep baseline evidence alongside candidate results; separate focused results from original-workload acceptance.
-- If retest still fails and an untried in-scope check can change the decision, reopen `diagnosis` without weakening the criterion.
-- Completion gate: require `pass` or `gap` on the exact final change, bind `delivery.candidate_id` (plus `base_sha256`, `patch_sha256`/`change_sha256`, `focused_report`, and `original_workload` whenever `completion_goal` is set or restoring via a changed candidate), and validate against `request.json`. If required work is blocked after jobs settle, deliver `partial`.
+<delivery>
+  <gate>Require pass or gap on the exact final change. Bind delivery.candidate_id, base_sha256, patch_sha256 or change_sha256, focused_report and original_workload for a completion_goal or restoration by a changed candidate. Validate against request.json.</gate>
+  <restored>For acceptance_restored use patched with focused_report or operator_policy with delivery.operator_optimization validated by operator_optimization.py against operator_verdict.py. Confirmed numerical_policy decisions require --operator-verdict.</restored>
+  <partial>Deliver partial if required work remains blocked after jobs settle.</partial>
+</delivery>
 
 ## Operator optimization
 
-Methods: [operator optimization](../../operator-optimize/SKILL.md), [handoff](../../operator-optimize/references/handoff.md), [backends](../../operator-optimize/references/backends.md), [shareable evidence](../../precision-compare/references/community-records.md#operator-variants).
+For each localized operator compare captured operands against FP64 with `operator_verdict.py`. [Hand off](../../operator-optimize/references/handoff.md) to [optimization](../../operator-optimize/SKILL.md) outside the bound within existing resources. Within the bound enter only if `operator_optimize.enabled`. Skip a gap without a localized operator. Optional work must preserve local delivery timing and original acceptance.
 
-- Enter only with a localized operator checked against FP64 on captured operands (`operator_verdict.py`):
-  - Outside bound → required round (does not grant new resources).
-  - Within bound + `operator_optimize.enabled` → optional optimization.
-  - Within bound + disabled, or `gap` without a localized operator → skip.
-- Try cheap variants (settings, backend switch, upstream version, slow fix) before writing a kernel. On Ascend NPU when `cannbot` is available, optionally delegate kernel generation via `skills/operator-optimize/scripts/cannbot_handoff.py` and verify every candidate with `kernel_check.py` + native end-to-end checks.
-- Run independent repeats on all required shapes, score against FP64, pair timing on one host/session, and record native workload results per kept change. Package with `operator_optimization.py` (`handoff_open` if measurements are missing, `round_delivered` when complete). Optional work never delays local delivery or alters original acceptance.
+Try settings, [backends](../../operator-optimize/references/backends.md), upstream versions and slow fixes before kernels. On Ascend NPU with `cannbot`, optionally delegate via `cannbot_handoff.py`. Verify candidates with `kernel_check.py` and native end-to-end tests. Use independent repeats on every required shape, FP64 scoring and paired timing on one host/session. Record native results per kept change. Package [evidence](../../precision-compare/references/community-records.md#operator-variants) with `operator_optimization.py` as `handoff_open` for missing measurements or `round_delivered` when complete.

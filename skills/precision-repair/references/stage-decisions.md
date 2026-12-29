@@ -35,8 +35,7 @@ Run `diagnosis_state.py render --state diagnosis.json --output issues.md`. Recor
     `upstream_status.py` — never a version tag such as `v0.15.0`, an invented
     name such as `community-0.7.5-backport`, or a frozen historical branch) is
     confirmed AND an explicit `--upgrade-blocker` is recorded.
-  - Environment, adapter or matching-reference results → `record_only`;
-    nothing to share → `no_action`.
+  - Environment or adapter results → `record_only` with `--reason environment_only` or `--reason adapter_only` respectively. Matching-reference results use `matches_reference` under the policy below. Use `no_action` when there is nothing to share.
 - **Numerical policy** (reference semantics first):
   - Reference keeps higher precision than the library + patch moves operator closer to FP64 → draft with `reference_semantics` (end-to-end delta is recorded as secondary evidence and does not veto the draft).
   - Operator confirmed outside its FP64 bound → draft on that evidence alone (independent of original-case acceptance).

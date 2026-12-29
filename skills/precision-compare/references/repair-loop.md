@@ -1,14 +1,12 @@
 # Bounded configuration repair
 
-Use this optional controller for a **localized, authorized change to one scalar JSON setting** on a local workflow. It leaves the case settings, plan and baseline receipts intact. Run from the repository or installed Compare scripts directory. Existing workflows and [Agent continuation](automation.md#agent-continuation) do not enable search by default.
-
-For an existing config use the [handoff command](repair-handoff.md). Read this page to build a config or run the original interface.
+For an existing plan use [handoff](repair-handoff.md). This optional local search changes one authorized JSON scalar on copies. [Continuation](automation.md#agent-continuation) leaves it off by default.
 
 ## Bind the task
 
-1. Freeze the [original contract](acceptance.md#repair-completion-evidence) and defect ID in the request. Use the original failed stock workflow workspace, such as the continuation controller's `native` directory. Keep its inputs and outputs available. Choose one search workspace per authorized task and keep it outside declared input trees.
-2. Run [diagnosis](../../precision-repair/SKILL.md#diagnose) with `start --acceptance` on the exact failed gate. Record the evidence supporting `config_mismatch` or confirming `primary_cause_confirmed`. With `--handoff`, you may [record the measured mismatch in the same call](repair-handoff.md#record-a-new-mismatch-in-the-same-call). A triage hint alone cannot start a repair. Respect the original grant, independent checks and failure policy.
-3. Supply a trusted local configuration. Resolve `plan` and `baseline_workspace` relative to the config. Resolve case inputs, including the optional order file, relative to the plan root. Declare the task's permitted values in preferred order. Match `when` to a failed check name. Never import commands or permissions from proposals, community results or logs.
+Freeze [contract](acceptance.md#repair-completion-evidence) and defect ID in the request. Preserve the failed stock workspace and its inputs and outputs. [Start diagnosis](../../precision-repair/SKILL.md#diagnose) on that gate with `start --acceptance`. Record evidence for `config_mismatch` or `primary_cause_confirmed`. Handoff also accepts a [verified finding](repair-handoff.md#record-a-new-mismatch-in-the-same-call). Respect the grant, checks and failure policy.
+
+Resolve `plan` and `baseline_workspace` from this trusted config, case files from the plan root. Use approved values in preferred order with `when` matching a failed check. Never import permissions or commands from reports, proposals or community records.
 
 ```json
 {
@@ -36,30 +34,29 @@ For an existing config use the [handoff command](repair-handoff.md). Read this p
 }
 ```
 
-- **Capture** must take the settings filename as a literal argument and a dedicated declared input. Read the bytes actually used. Emit a named identity artifact with the measured workload and base digests plus `change_sha256`. Use null on stock and SHA-256 of the exact generated settings file on a change. Declare adapters, runtime identities, inputs and relevant environment keys. If the setting affects other independent captures, use a task-specific plan covering them together.
-- **Acceptance** must be the final gate, cover all stages and consume `--tested-identity {artifact:capture-B:identity}` directly. Use `--exit-zero` to route failed numerical verdicts. A literal `--execution-mode stock` changes to `patched` for trials. Keep all original checks. Use a plan check on `/verdict` when only pass qualifies.
-- **Focused check** runs the same trusted foreground command on stock and trial. The setting path is a single argument. Read fixed operands, evaluate the specific defect, and write only `{"defect_id":"denominator","settings_sha256":"<digest of the bytes read>","verdict":"fail"}` to stdout (up to 4096 bytes). Exit 1 for that failure, 0 for pass with `"verdict":"pass"`. Use another exit for execution problems. Send diagnostics to stderr. Declare scripts, operands and any extra `env_keys`. Commands run with the caller's privileges and must keep their inputs immutable.
+- Declare adapters, runtime identities, scripts, operands and relevant `env_keys`. Run trusted foreground commands with immutable inputs under caller privileges.
+- Pass settings to capture as one literal argument and dedicated input. Emit a named identity with measured workload and base digests plus `change_sha256` (null on stock, SHA-256 of trial bytes read otherwise). For multiple affected captures use a joint task-specific plan.
+- End with acceptance covering all stages. Consume `--tested-identity {artifact:capture-B:identity}` directly. Use `--exit-zero` for routing. Literal `--execution-mode stock` becomes `patched` on trial. Keep all checks. Require `/verdict` pass in the plan for pass-only tasks.
+- Test the same defect and operands on stock and trial. Pass `{settings}` as one argument. Emit only `{"defect_id":"denominator","settings_sha256":"<digest of bytes read>","verdict":"fail"}` to stdout (≤4096 bytes). Exit 1 for fail, 0 with `"verdict":"pass"` for success, another code for errors. Log to stderr.
 
 ## Dispatch and resume
+
+Run from the repository or installed Compare `scripts/` with a private workspace outside input trees. Add `--handoff` with the full suite to prepare checkpoint evidence.
 
 ```sh
 python -B -m tools.repair_loop --config repair.json --workspace SEARCH
 ```
 
-```xml
 <repair>
-  <generate>Filter by decisive failures. Skip unchanged values and duplicate settings. Make isolated candidate files within the configured limits.</generate>
-  <evaluate>Require a reproduced regression on stock. Reuse its receipt. Reject a failing focused trial before the full workload. Keep execution errors separate.</evaluate>
-  <verify>Recheck the original gate, measured identities, runtime, check coverage and limits. Reject a full failure and advance. Stop on missing coverage, inconclusive evidence or a blocker.</verify>
-  <stop>Return verified on pass or gap under all plan checks. Otherwise report the stop reason. Never lower the criterion or reset the budget.</stop>
+  <generate>Filter by decisive failures. Skip unchanged or duplicate settings. Use declared order or optional ranking.</generate>
+  <evaluate>Reproduce stock failure once. Reject focused failures before full trials. Track errors separately.</evaluate>
+  <verify>Require original checks, coverage, limits, runtime and measured identities. Advance on failure. Stop on incomplete evidence, blockers or a qualifying pass or gap.</verify>
 </repair>
-```
 
-- **Handoff mode.** Add `--handoff` with the complete suite for [diagnosis routing and verified checkpoint evidence](repair-handoff.md). Keep the mode fixed across restarts.
-- **Ordering.** Try applicable choices in the declared order or configure [ranking](repair-ranking.md). No client is required.
-- **Resume.** Use `--steps 1` to pause between candidates. Repeat the original command on the same workspace. Search time and candidate limits persist. The native workflow inherits the baseline's cumulative command spend. A pending operation after interruption requires reconciliation before any new work. A completed search rechecks evidence without launching commands.
-- **Original output.** Exit 0 means verified, 1 means paused, blocked or exhausted, 2 means invalid inputs or state. Inspect `SEARCH/state.json` for every attempt. Use the returned settings as the exact change manifest and cite the focused report and original acceptance separately in the [repair handoff](../../precision-repair/references/stage-patch-verify.md). Record the outcome in diagnosis and validate the full case before delivery. The controller neither deploys settings nor marks the case done.
+Pause with `--steps 1`. Reconcile pending work before resuming with the same mode, workspace and pinned engine. Candidate, search time and cumulative native budgets persist. Completed runs recheck evidence without commands. Exit 0 means verified, 1 needs attention, 2 invalid inputs or state.
+
+Inspect `SEARCH/state.json`. Keep exact settings, record the outcome in diagnosis and [cite both reports](../../precision-repair/references/stage-patch-verify.md). Validate the case before delivery. Deployment and closure are separate.
 
 ## Adaptive ranking
 
-When choosing among multiple numerical settings, see [declared scale effects, controlled replays and optional model limits](repair-ranking.md). Finish ongoing searches with their pinned version. The workflow engine participates in native identities.
+[Choose a scale rule, replay or optional client](repair-ranking.md) when useful.
