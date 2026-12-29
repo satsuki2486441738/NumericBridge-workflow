@@ -160,6 +160,214 @@ class RepairLoopTests(unittest.TestCase):
     def ledger(self, directory=None):
         return json.loads(((directory or self.search) / 'state.json').read_text())
 
+    def adaptive(self, *, model=None, cpu=None, only=None, limit=3, root=None, variant='default'):
+        path = self.prepare(limit=limit, root=root, variant=variant)
+        cfg = json.loads(path.read_text())
+        del cfg['order']
+        if only:
+            cfg['choices'] = [c for c in cfg['choices'] if c['id'] in only]
+        policy = cfg['adaptive'] = {}
+        if cpu is not None:
+            policy['replay'] = cpu
+        if model is not None:
+            policy['model'] = model
+        path.write_text(json.dumps(cfg))
+        return path
+
+    def adapter(self, script, *, kind='model', **kw):
+        cfg = dict(inputs=[], argv=[sys.executable, '-IB', '-c', script, '{request}'],
+                   estimate_seconds=.001, timeout=3)
+        if kind == 'model':
+            cfg.update(max_calls=2, max_prompt_bytes=2048)
+        else:
+            cfg['metric'] = 'error'
+        return dict(cfg, **kw)
+
+    def cpu_adapter(self, stale=False):
+        report = replay.interventions(dict(metric='error', baseline=10, noise=0,
+                                           runs={'bad': 0, 'revert:bad': 4, 'good': 3, 'revert:good': 10,
+                                                 'partial': 1, 'revert:partial': 10}))
+        script = """import json,sys,hashlib
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+assert len(json.loads(raw)['acceptance_sha256']) == 64
+digest = hashlib.sha256(raw).hexdigest()
+print(json.dumps(dict(%r, request_sha256=%s)))
+""" % (report, "'stale'" if stale else 'digest')
+        return self.adapter(script, kind='replay')
+
+    def test_adaptive_single_and_verified_hit_skip_ranking_but_retest(self):
+        model = self.adapter("""print('["good","bad","partial"]')""")
+        cfg = self.adaptive(model=model, only=['good'])
+        self.assertEqual(repair(cfg, self.search)['candidate'], 'good')
+        self.assertEqual(self.ledger()['decisions'][0]['strategy'], 'direct')
+        self.assertFalse((self.search / 'decisions').exists())
+        cfg = self.adaptive(model=model, root=self.root / 'first')
+        old = cfg.parent / 'search'
+        first = repair(cfg, old)
+        self.assertEqual(self.ledger(old)['decisions'][0]['strategy'], 'batch')
+        self.assertEqual(first['attempts'], 1)
+        cfg = self.adaptive(model=model, cpu=self.cpu_adapter(), root=self.root / 'next')
+        new = cfg.parent / 'search'
+        result = repair(cfg, new, prefer=old)
+        self.assertEqual((result['preferred'], result['attempts']), ('good', 1))
+        self.assertNotEqual(result['acceptance'], first['acceptance'])
+        self.assertFalse((new / 'decisions').exists())
+        self.assertEqual(self.ledger(new)['decisions'][0]['strategy'], 'prior')
+        self.assertEqual(len(self.ledger(new / 'native')['history']), 4)
+        cfg = self.adaptive(model=model, cpu=self.cpu_adapter(), root=self.root / 'drift', variant='new')
+        self.assertIsNone(repair(cfg, cfg.parent / 'search', prefer=old)['preferred'])
+        self.assertEqual(self.ledger(cfg.parent / 'search')['decisions'][0]['strategy'], 'replay')
+
+    def test_adaptive_replay_is_lazy_bound_and_cannot_certify(self):
+        cfg = self.adaptive(cpu=self.cpu_adapter(), model=self.adapter('raise RuntimeError()'))
+        self.assertEqual(repair(cfg, self.search, steps=1)['status'], 'paused')
+        state = self.ledger()
+        self.assertEqual(state['order'], ['partial', 'good', 'bad'])
+        self.assertEqual(state['attempts'][0]['outcome'], 'fail')
+        self.assertEqual(state['decisions'][0]['result'], 'ranked')
+        self.assertEqual(repair(cfg, self.search)['status'], 'verified')
+        self.assertEqual(self.ledger()['decisions'], state['decisions'])
+        self.assertEqual(len(list((self.search / 'decisions').iterdir())), 1)
+        (Path(state['decisions'][0]['run']) / 'stdout.bin').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'evidence changed'):
+            repair(cfg, self.search)
+
+    def test_adaptive_stale_replay_does_not_call_a_model_or_promote(self):
+        cfg = self.adaptive(cpu=self.cpu_adapter(stale=True), model=self.adapter('raise RuntimeError()'), limit=1)
+        result = repair(cfg, self.search)
+        self.assertEqual(result['status'], 'budget_exhausted')
+        state = self.ledger()
+        self.assertEqual(state['attempts'][0]['id'], 'bad')
+        self.assertEqual([(d['strategy'], d['result']) for d in state['decisions']], [('replay', 'invalid')])
+
+    def test_adaptive_steps_use_actual_feedback_and_only_untried_choices(self):
+        model = self.adapter("""import sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text()
+print('["good"]' if '"bad":"focused_fail"' in text else '["bad"]')
+""", max_ids=1)
+        cfg = self.adaptive(model=model)
+        self.assertEqual(repair(cfg, self.search, steps=1)['status'], 'paused')
+        self.assertEqual(len(self.ledger()['decisions']), 1)
+        result = repair(cfg, self.search)
+        self.assertEqual((result['status'], result['attempts']), ('verified', 2))
+        state = self.ledger()
+        self.assertEqual([d['strategy'] for d in state['decisions']], ['step', 'step'])
+        self.assertEqual(state['order'], ['bad', 'good', 'partial'])
+        self.assertEqual(state['decisions'][1]['model_calls_used'], 1)
+        self.assertEqual(state['decisions'][1]['prompt_bytes_used'], state['decisions'][0]['prompt_bytes'])
+        prompt = (self.search / 'request-2').read_text()
+        self.assertNotIn(str(self.root), prompt)
+        self.assertNotIn('keep', prompt)
+        data = json.loads(prompt.partition('<evidence>')[2].partition('</evidence>')[0])
+        self.assertEqual(data['choices'], dict(partial='local', good='fixed'))
+        self.assertEqual(data['rejected'], dict(bad='focused_fail'))
+        self.assertEqual(result, repair(cfg, self.search))
+        self.assertEqual(self.ledger(), state)
+
+    def test_adaptive_call_and_byte_caps_survive_resumption(self):
+        for index, (limits, reason) in enumerate([({'max_calls': 1}, 'model call limit'),
+                                                  ({'max_prompt_bytes': 512}, 'prompt byte limit')]):
+            with self.subTest(reason=reason):
+                model = self.adapter("""print('["bad"]')""", max_ids=1, **limits)
+                cfg = self.adaptive(model=model, root=self.root / str(index))
+                search = cfg.parent / 'search'
+                self.assertEqual(repair(cfg, search, steps=1)['status'], 'paused')
+                self.assertEqual(repair(cfg, search)['status'], 'verified')
+                state = self.ledger(search)
+                self.assertEqual(len(list((search / 'decisions').iterdir())), 1)
+                self.assertEqual(state['decisions'][-1]['reason'], reason)
+                self.assertEqual(state['order'], ['bad', 'partial', 'good'])
+
+    def test_adaptive_invalid_reply_cannot_expand_choices_or_retry(self):
+        for i, reply in enumerate([['good', 'good', 'bad'], ['good'], ['good', 'unknown', 'bad'],
+                                   [{'argv': ['exit']}, 'good', 'bad'], {'verdict': 'pass'}]):
+            with self.subTest(reply=reply):
+                model = self.adapter('print(' + repr(json.dumps(reply)) + ')')
+                cfg = self.adaptive(model=model, root=self.root / str(i))
+                search = cfg.parent / 'search'
+                self.assertEqual(repair(cfg, search, steps=1)['status'], 'paused')
+                state = self.ledger(search)
+                self.assertEqual(state['attempts'][0]['id'], 'bad')
+                self.assertEqual((state['decisions'][0]['result'], state['ranked_until']), ('invalid', 3))
+
+    def test_adaptive_timeout_pending_and_input_drift_prevent_duplicate_calls(self):
+        model = self.adapter('import time; time.sleep(10)', timeout=.04)
+        cfg = self.adaptive(model=model)
+        result = repair(cfg, self.search)
+        self.assertEqual((result['status'], result['attempts']), ('blocked', 0))
+        self.assertEqual(self.ledger()['decisions'][0]['status'], 'timed_out')
+        self.assertEqual(repair(cfg, self.search), result)
+        self.assertEqual(len(list((self.search / 'decisions').iterdir())), 1)
+        script = self.root / 'script'
+        script.write_text('one')
+        model = self.adapter("""print('["bad"]')""", max_ids=1, inputs=[str(script)])
+        cfg = self.adaptive(model=model, root=self.root / 'pending')
+        search = cfg.parent / 'search'
+        repair(cfg, search, steps=1)
+        state = self.ledger(search)
+        (search / 'state.json').write_text(json.dumps(dict(state, pending='ranking model')))
+        self.assertEqual(repair(cfg, search)['status'], 'blocked')
+        self.assertEqual(len(list((search / 'decisions').iterdir())), 1)
+        script.write_text('two')
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            repair(cfg, search)
+
+    def test_policy_uses_remaining_time_native_cost_and_candidate_limits(self):
+        from tools.repair_policy import decide
+        state = dict(order=['a', 'b', 'c'], preferred=None, attempts=[], decisions=[])
+        model = self.adapter('pass', estimate_seconds=2)
+        policy = dict(model=model)
+
+        def pick(**changes):
+            terms = dict(trials=3, seconds=30, focus=.1, native=2, native_left=20)
+            return decide(policy, state, **dict(terms, **changes))['strategy']
+
+        self.assertEqual(pick(), 'batch')
+        self.assertEqual(pick(native=.1), 'direct')
+        self.assertEqual(pick(seconds=3), 'direct')
+        self.assertEqual(pick(native_left=1), 'direct')
+        self.assertEqual(pick(trials=1), 'step')
+        self.assertEqual(pick(native_left=2.1), 'step')
+        self.assertEqual(pick(native=.1, trials=1), 'step')
+        self.assertEqual(pick(seconds=4.15), 'step')
+
+    def test_ranking_cost_reduces_requested_ids_and_observed_cost_guides_retries(self):
+        from tools.repair_policy import decide
+        state = dict(order=['a', 'b', 'c', 'd'], preferred=None, attempts=[], decisions=[])
+        policy = dict(model=self.adapter('pass', estimate_seconds=4, timeout=8))
+        terms = dict(trials=4, seconds=7, focus=.5, native=2, native_left=100)
+        row = decide(policy, state, **terms)
+        self.assertEqual((row['estimated_slots'], row['slots_after_ranking'], row['take']), (2, 1, 1))
+        self.assertEqual(row['strategy'], 'step')
+        state['decisions'].append(dict(row, wall_seconds=6, prompt_bytes=100))
+        state['attempts'].append(dict(id='a', outcome='fail'))
+        self.assertEqual(decide(policy, state, **terms)['strategy'], 'direct')
+
+    def test_exhausted_native_budget_prevents_optional_dispatch(self):
+        cfg = self.adaptive(model=self.adapter('raise RuntimeError()'))
+        plan = self.root / 'plan'
+        spec = json.loads(plan.read_text())
+        spec['budget_seconds'] = sum(r['wall_seconds'] for r in self.ledger(self.root / 'baseline')['history'])
+        plan.write_text(json.dumps(spec))
+        result = repair(cfg, self.search)
+        self.assertEqual((result['status'], result['attempts']), ('budget_exhausted', 0))
+        self.assertFalse((self.search / 'runs').exists())
+        self.assertFalse((self.search / 'decisions').exists())
+
+    def test_invalid_policy_and_static_conflict_fail_before_running(self):
+        cfg = self.prepare()
+        spec = json.loads(cfg.read_text())
+        for changes in [dict(adaptive={}), dict(adaptive={'model': self.adapter('pass', max_calls=True)}),
+                        dict(adaptive={'model': self.adapter('pass', estimate_seconds=10)}),
+                        dict(adaptive={'replay': self.adapter('pass', kind='replay', argv=['exit'])})]:
+            cfg.write_text(json.dumps(dict(spec, **changes)))
+            with self.assertRaises(ValueError):
+                repair(cfg, self.search)
+            spec.pop('order', None)
+        self.assertFalse((self.search / 'runs').exists())
+
     def test_resume_filters_rejects_and_proves_the_exact_change(self):
         cfg = self.prepare()
         self.assertEqual(repair(cfg, self.search, steps=1)['status'], 'paused')

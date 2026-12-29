@@ -26,8 +26,13 @@ from tools.workflow import run_workflow
 ROOT = Path.cwd().resolve()
 PYTHON = [sys.executable, '-IB']
 METRIC = 'gradient_norm_ratio'
-MODES = ['serial', 'batch', 'native', 'prior', 'replay']
+MODES = ['serial', 'batch', 'native', 'prior', 'replay', 'adaptive', 'cold']
 SCENARIOS = ['direct', 'masked', 'repeat', 'drift', 'no-solution', 'limit', 'tight']
+# Separate unscaling fixture without a supplied replay adapter.
+# Entries specify the applied multiplier, candidate divisors and trial cap.
+SCALES = {'scale-single': (8, [8], 1), 'scale-open': (8, [2, 4, 8, 16], 4),
+          'scale-none': (12, [2, 4, 8, 16], 4), 'scale-two': (16, [2, 4, 8, 16], 2),
+          'scale-one': (4, [2, 4, 8, 16], 1)}
 CHOICES = {'half': 'divide_by_two', 'rows': 'mean_all_rows', 'valid': 'mean_valid_rows'}
 REDUCE = """
 def reduce_sum(total, mode, counts):
@@ -77,6 +82,36 @@ np.savez(out/'grad.npz', weight=np.array([math.fsum(col)/len(active) for col in 
 (out/'exact').write_text(json.dumps(dict(kind='exact-checks', checks=dict(valid_counts=len(active)==sum(counts)),
                                          missing=[])))
 """
+UNSCALE = """
+def unscale(gradient, divisor):
+    return gradient / divisor
+"""
+SCALE_FOCUS = UNSCALE + """
+import hashlib, json, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+multiplier = json.loads(Path('batch.json').read_bytes())['scale']
+ok = unscale(3.25*multiplier, json.loads(raw)['unscale_divisor']) == 3.25
+print(json.dumps(dict(defect_id='unscale', settings_sha256=hashlib.sha256(raw).hexdigest(),
+                      verdict='pass' if ok else 'fail')))
+sys.exit(0 if ok else 1)
+"""
+SCALE_CAPTURE = UNSCALE + """
+import hashlib, json, sys, numpy as np
+from pathlib import Path
+settings, out = map(Path, sys.argv[1:])
+raw = settings.read_bytes()
+batch = Path('batch.json').read_bytes()
+x = json.loads(batch)
+grad = np.asarray(x['rows'], dtype=np.float32).mean(axis=0)
+value = unscale(grad*x['scale'], json.loads(raw)['unscale_divisor'])
+np.savez(out/'grad.npz', weight=value)
+(out/'observed').write_text(json.dumps(value.tolist()))
+identity = dict(workload_sha256=hashlib.sha256(batch).hexdigest(),
+                base_sha256=hashlib.sha256(Path('capture.py').read_bytes()+Path('stock.json').read_bytes()).hexdigest(),
+                change_sha256=None if raw==Path('stock.json').read_bytes() else hashlib.sha256(raw).hexdigest())
+(out/'identity').write_text(json.dumps(identity))
+"""
 
 
 def sha(data):
@@ -97,12 +132,20 @@ def prepare(root, scenario, criterion):
     n = {'drift': 5, 'limit': 6}.get(scenario, 4)
     batch = dict(rows=np.arange(1, n*7+1).reshape(n, 7).tolist(),
                  counts=[1]*(n-1) + [int(scenario == 'direct')], additional_fault=scenario == 'no-solution')
+    field, stock, defect = 'reduction', 'sum', 'denominator'
+    capture, focus, inputs = CAPTURE, FOCUS, []
+    limit = 2 if scenario in ('limit', 'tight') else 3
+    if scenario in SCALES:
+        multiplier, divisors, limit = SCALES[scenario]
+        field, stock, defect = 'unscale_divisor', 1, 'unscale'
+        capture, focus, inputs = SCALE_CAPTURE, SCALE_FOCUS, ['batch.json']
+        batch = dict(rows=[[2, -3, -1], [5, 8, 4], [3, 0, -7], [6, -9, 2]], counts=[1]*4, scale=multiplier)
     save(root / 'batch.json', batch)
-    save(root / 'stock.json', dict(reduction='sum', dtype='fp32'))
-    (root / 'capture.py').write_text(CAPTURE)
+    save(root / 'stock.json', {field: stock, 'dtype': 'fp32'})
+    (root / 'capture.py').write_text(capture)
     contract = dict(workload_sha256=sha((root / 'batch.json').read_bytes()),
-                    base_sha256=sha(CAPTURE.encode() + (root / 'stock.json').read_bytes()), **criterion)
-    save(root / 'request', dict(original_contract=contract, defect_id='denominator', failure_policy='diagnose'))
+                    base_sha256=sha(capture.encode() + (root / 'stock.json').read_bytes()), **criterion)
+    save(root / 'request', dict(original_contract=contract, defect_id=defect, failure_policy='diagnose'))
 
     def stage(name, argv, inputs, outputs, **kw):
         return dict(id=name, skill='precision-compare', argv=PYTHON+argv, timeout=10, inputs=inputs,
@@ -136,9 +179,12 @@ def prepare(root, scenario, criterion):
     ratio = hypothesis['evidence']['norm_ratio']
     # Confirm the scaling fault from operands independently of the proposed fixes.
     assert 'scaling' in hypothesis['statement']
-    assert math.isclose(ratio, sum(batch['counts'])*(1.25 if batch['additional_fault'] else 1), rel_tol=1e-5)
+    expected = batch.get('scale', sum(batch['counts'])*(1.25 if batch.get('additional_fault') else 1))
+    assert math.isclose(ratio, expected, rel_tol=1e-5)
+    finding = ('unscale divisor differs from applied loss scale' if scenario in SCALES
+               else 'sum is missing the active count denominator')
     action = diagnose('record', '--next', '--hypothesis', hypothesis['id'], '--label', 'config_mismatch',
-                      '--evidence', decision, '--finding', 'sum is missing the active count denominator')
+                      '--evidence', decision, '--finding', finding)
     assert action['action'] == 'recompare'
     options = list(CHOICES)
     if scenario == 'direct':
@@ -146,10 +192,13 @@ def prepare(root, scenario, criterion):
     choices = [dict(id=k, value=CHOICES[k], when=METRIC) for k in options]
     choices += [dict(id='repeat-rows', value=CHOICES['rows'], when=METRIC),
                 dict(id='unchanged', value='sum', when=METRIC)]
+    if scenario in SCALES:
+        options = [f'd{x}' for x in divisors]
+        choices = [dict(id=k, value=v, when=METRIC) for k, v in zip(options, divisors)]
     cfg = dict(schema_version=1, plan='plan', baseline_workspace='base', request='request',
                diagnosis='diag', hypothesis=hypothesis['id'], settings='stock.json', capture='capture',
-               field='reduction', choices=choices, max_candidates=2 if scenario in ('limit', 'tight') else 3,
-               focused=dict(argv=PYTHON+['-c', FOCUS, '{settings}'], timeout=5, inputs=[]),
+               field=field, choices=choices, max_candidates=limit,
+               focused=dict(argv=PYTHON+['-c', focus, '{settings}'], timeout=5, inputs=inputs),
                budget_seconds=60, jobs=2)
     save(root / 'config', cfg)
     return decision, options
@@ -252,7 +301,70 @@ def replay_order(root, decision):
     return root / 'replay'
 
 
-def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=None):
+# Runs only when the policy pays for replay. No precomputed ranking or
+# knowledge of the scenario. Both paths use the same interventions function.
+CPU_ADAPTER = """
+import hashlib, json, math, runpy, sys
+from pathlib import Path
+tool, path = sys.argv[1:]
+raw = Path(path).read_bytes()
+data = json.loads(raw)
+history = json.loads(Path('base/state.json').read_bytes())['history']
+observed = next(r for r in history if r['stage']=='capture')['outputs']['observed']
+record = Path(observed['path']).read_bytes()
+assert hashlib.sha256(record).hexdigest() == observed['identity']['sha256']
+total = json.loads(record)
+batch = json.loads(Path('batch.json').read_bytes())
+counts = batch['counts']
+active = [r for r,c in zip(batch['rows'], counts) if c]
+expected = [math.fsum(col)/len(active) for col in zip(*active)]
+def error(divisor):
+    return math.dist([x/divisor for x in total], expected)/math.hypot(*expected)
+divisors = dict(divide_by_two=2, mean_all_rows=len(counts), mean_valid_rows=sum(counts))
+runs = {}
+for name, mode in data['choices'].items():
+    runs[name] = error(divisors[mode])
+    runs['revert:'+name] = error(1)
+spec = dict(metric='relative_l2', baseline=error(1), noise=abs(error(1)-error(1)), runs=runs)
+report = runpy.run_path(tool)['interventions'](spec)
+print(json.dumps(dict(report, request_sha256=hashlib.sha256(raw).hexdigest())))
+"""
+
+# A deterministic stand-in for the optional client on the numerical fixture.
+# The only signal is the measured ratio that appears in the model request.
+SCALE_CLIENT = """
+import json, re, sys
+from pathlib import Path
+prompt = sys.argv[1] if sys.argv[1].startswith('<task>') else Path(sys.argv[1]).read_text()
+data = json.loads(prompt.partition('<evidence>')[2].partition('</evidence>')[0])
+ratio = next(r['value'] for r in data['failed'] if r['name']=='gradient_norm_ratio')
+choices = data['choices']
+rank = sorted(choices, key=lambda k: abs(choices[k]-ratio))
+limit = re.search(r'Return exactly ([0-9]+)', prompt)
+take = 1 if 'Return one key' in prompt else int(limit[1]) if limit else len(rank)
+print(json.dumps(rank[:take]))
+"""
+
+
+def adaptive_config(root, replay, client=None):
+    # Forecast a remote client, even in the CPU-only runs. The stub itself
+    # incurs only local process cost. No remote calls in the CLI benchmark.
+    model = client or dict(argv=PYTHON+['-c', SCALE_CLIENT, '{request}'], inputs=[],
+                           estimate_seconds=21.2, timeout=55, max_calls=1, max_prompt_bytes=2048)
+    policy = dict(model=model)
+    if replay:
+        tool = str(ROOT / 'skills/precision-repair/scripts/replay.py')
+        policy['replay'] = dict(argv=PYTHON+['-c', CPU_ADAPTER, tool, '{request}'],
+                                inputs=[tool, 'batch.json', 'base/state.json'], metric='relative_l2',
+                                estimate_seconds=.04, timeout=5)
+    save(root / 'adaptive', dict(load_json(root / 'config'), adaptive=policy))
+    return root / 'adaptive'
+
+
+def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=None, model=None):
+    scaled = scenario in SCALES
+    if scaled and mode not in ('batch', 'native', 'adaptive'):
+        raise ValueError('unscaling supports batch, native and adaptive modes')
     decision, options = prepare(root, scenario, criterion)
     search = root / 'search'
     prompts = []
@@ -261,15 +373,21 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
 
     def client(prompt, expected):
         prompts.append(prompt)
+        if scaled and provider is None:
+            return json.loads(subprocess.check_output(PYTHON+['-c', SCALE_CLIENT, prompt]))
         return (provider or scripted)(prompt, expected)
 
     start = time.perf_counter()
     preferred = None
+    decisions = []
+    effects = None
     if mode == 'serial':
         status, trials = serial(root, decision, options, client)
     else:
         from tools.repair_loop import rank_prompt, repair
         cfg = root / 'config'
+        if mode in ('adaptive', 'cold'):
+            cfg = adaptive_config(root, not scaled, model)
         if mode == 'replay':
             cfg = replay_order(root, decision)
         if mode == 'batch':
@@ -278,15 +396,32 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
             ranked = client(rank_prompt(cfg), options)
             assert sorted(ranked) == sorted(options)
             save(root / 'order', ranked)
-        result = repair(cfg, search, prefer=prior if mode == 'prior' else None)
+        result = repair(cfg, search, prefer=prior if mode in ('prior', 'adaptive') else None)
         status = result['status']
         assert status in ('verified', 'exhausted', 'budget_exhausted'), result
         preferred = result['preferred']
-        trials = load_json(search / 'state.json')['attempts']
+        ledger = load_json(search / 'state.json')
+        trials = ledger['attempts']
     ms = round((time.perf_counter()-start)*1000, 3)
+    if mode == 'replay':
+        effects = load_json(root / 'effects')
+    if mode in ('adaptive', 'cold'):
+        for i, row in enumerate(ledger['decisions'], 1):
+            decisions.append({k: v for k, v in row.items() if k != 'run'})
+            if row.get('adapter') == 'model':
+                prompt = (search / f'request-{i}').read_text()
+                assert sha(prompt.encode()) == row['request_sha256']
+                prompts.append(prompt)
+            elif row.get('adapter') == 'replay':
+                effects = load_json(Path(row['run']) / 'stdout.bin')
+                assert effects.pop('request_sha256') == row['request_sha256']
+            if 'adapter' in row and model is None:
+                assert row['result'] == 'ranked', row
     history = load_json(search / 'native/state.json')['history']
     if mode != 'serial':
+        initial = (search / 'state.json').read_bytes()
         assert result == repair(cfg, search)
+        assert initial == (search / 'state.json').read_bytes()
         assert history == load_json(search / 'native/state.json')['history']
     assert all(sha((root / file).read_bytes()) == value for file, value in frozen.items())
     assert sum(s['stage'] == 'reference' for s in history) == 1
@@ -303,26 +438,35 @@ def measure(root, scenario, mode, criterion, tokenizer, *, prior=None, provider=
             assert doc['execution_mode'] == 'patched' and doc['verdict'] == item['outcome']
             event['checks'] = [{k: v for k, v in r.items() if k != 'report'} for r in doc['checks']+doc['exact']]
         records.append(event)
-    if provider is None:
-        expected = {'limit': 'budget_exhausted', 'no-solution': 'exhausted'}.get(scenario, 'verified')
-        if scenario == 'limit' and mode == 'replay':
-            expected = 'verified'
-        if scenario == 'tight' and mode not in ('prior', 'replay'):
+    if scaled and provider is None and model is None:
+        expected = 'exhausted' if scenario == 'scale-none' else 'verified'
+        if mode == 'native' and scenario in ('scale-two', 'scale-one'):
             expected = 'budget_exhausted'
         assert status == expected, (scenario, mode, status)
-        assert (preferred == 'valid') == (mode == 'prior' and scenario in ('repeat', 'tight'))
+        if mode == 'adaptive':
+            wanted = {'scale-two': 'batch', 'scale-one': 'step'}.get(scenario, 'direct')
+            assert decisions and all(d['strategy'] == wanted for d in decisions), (scenario, decisions)
+    elif provider is None and model is None:
+        expected = {'limit': 'budget_exhausted', 'no-solution': 'exhausted'}.get(scenario, 'verified')
+        if scenario == 'limit' and mode in ('replay', 'adaptive', 'cold'):
+            expected = 'verified'
+        if scenario == 'tight' and mode not in ('prior', 'replay', 'adaptive', 'cold'):
+            expected = 'budget_exhausted'
+        assert status == expected, (scenario, mode, status)
+        assert (preferred == 'valid') == (mode in ('prior', 'adaptive') and scenario in ('repeat', 'tight'))
         if status == 'verified':
             assert records[-1]['id'] == 'valid' and records[-1]['outcome'] == 'pass'
     focus = len(list((search / 'runs').glob('*/command.json')))
     assert focus == 1+len(trials)
     return dict(status=status, preferred=preferred, attempts=len(trials), records=records, contract=contract,
-                replays=int(mode == 'replay'), effects=load_json(root / 'effects') if mode == 'replay' else None,
+                replays=int(effects is not None), effects=effects, decisions=decisions,
                 commands=len(history)-4, focused=focus, ms=ms, calls=len(prompts),
                 prompt_tokens=sum(len(tokenizer.encode(p)) for p in prompts), prompts=prompts)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--suite', choices=['reduction', 'unscale'], default='reduction')
     p.add_argument('--mode', choices=MODES, required=True)
     p.add_argument('--output', type=Path, required=True)
     args = p.parse_args()
@@ -334,9 +478,10 @@ def main():
     tokenizer = tiktoken.get_encoding('o200k_base')
     with TemporaryDirectory() as temp:
         folder = Path(temp).resolve()
+        scenarios = SCENARIOS if args.suite == 'reduction' else SCALES
         cases = {s: measure(folder / s, s, args.mode, criterion, tokenizer, prior=folder / 'masked/search')
-                 for s in SCENARIOS}
-    save(args.output, dict(mode=args.mode, commit=git('rev-parse', 'HEAD'), cases=cases,
+                 for s in scenarios}
+    save(args.output, dict(suite=args.suite, mode=args.mode, commit=git('rev-parse', 'HEAD'), cases=cases,
                            script_sha256=sha(Path(__file__).read_bytes()), python=platform.python_version(),
                            numpy=np.__version__, tiktoken=tiktoken.__version__, encoding=tokenizer.name))
 

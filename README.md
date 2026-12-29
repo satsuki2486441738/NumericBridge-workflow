@@ -68,7 +68,7 @@ Workflow accelerators (`v0.3.1`):
 
 In this checkout, [Agent continuation](skills/precision-compare/references/automation.md#agent-continuation) runs the bound plan, verifies each repair and tracks retry limits per branch. It also supports native-only runs with zero model calls. [Diagnosis](skills/precision-repair/SKILL.md#diagnose) can rank saved evidence, resume a matching case and return the next action with each recorded check.
 
-[Bounded repair](skills/precision-compare/references/repair-loop.md) tests approved configuration choices, rejects ineffective fixes and rechecks the original workload. A prior verified result can guide the order of a new search.
+[Bounded repair](skills/precision-compare/references/repair-loop.md) tests approved settings against the original workload. Optional [adaptive ranking](skills/precision-compare/references/repair-loop.md#adaptive-ranking) uses prior evidence, measured verification time and remaining budgets to decide when to run CPU replay or request candidate IDs from an authorized client.
 
 [Two-side automation](skills/precision-compare/references/automation.md) covers validated plans, bounded remote resume, native vLLM preflight on Ascend 910C and B200, and explicitly granted minimal inference evidence exchange. For a completed legacy case held at catalog validation, [recover its official preview](community/numeric-workflow-integration.md#recover-a-legacy-checkpoint) without reevaluating or submitting it.
 

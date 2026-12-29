@@ -86,6 +86,12 @@ Use `serial` on the previous checkout and `batch`, `native`, `prior` and `replay
 
 Timing covers repair after the failed comparison and diagnosis, including any scripted client processes. It excludes fixture creation, scoring and resume checks. Prompt counts measure only the generated request text. These synthetic CPU cases use real NumPy captures and the FP32 gate. Inspect per-attempt checks and identities before comparing latency. No provider, GPU or NPU is involved.
 
+### Compare adaptive scheduling
+
+Use the same fixture and invocation above with `--mode adaptive`. The default reduction suite computes replay effects only on dispatch and offers a prior success from the same block. Compare against `cold` without the prior on the same revision and against `replay` and `batch` on a revision with static ranking. The static and scheduled replay implementations both evaluate the captured sum against the masked FP64 mean. Check the effects within floating-point precision.
+
+Add `--suite unscale` for five loss-scaling cases with no replay adapter. Compare `native`, `batch` and `adaptive`. The scripted client orders divisors by distance to the measured norm ratio. The policy forecasts a 21.2 s remote call. Only actual local client time is included in the CPU measurements. The fixture checks the native gate, trial caps, no-solution controls, preservation of inputs and zero-command resume. Inspect the recorded decisions and compare success before timing.
+
 ## Migrating old script commands
 
 Run from repository root (flags unchanged; `.github/` retains GitHub platform config only; final reports live in the [server catalog](../docs/community-storage.md); frozen provenance strings stay untouched):

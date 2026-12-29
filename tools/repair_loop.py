@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import time
 
+from . import repair_policy
 from .conditions import canonical, load_json
 from .continuation import _ancestors
 from .contribution_contract import DIGEST, SLUG
@@ -107,11 +108,15 @@ def _choices(cfg, stock, failures, order):
 
 
 def _rank_replay(binding, path, original, choices):
+    _require(binding['sha256'] == _hash(path) and binding['acceptance_sha256'] == _hash(original),
+             'replay binding mismatch')
+    return _controlled_order(load_json(path), binding['metric'], choices)
+
+
+def _controlled_order(report, metric, choices):
     """Only individually measured improvements with successful revert controls."""
-    report = load_json(path)
-    _require(binding['sha256'] == _hash(path) and binding['acceptance_sha256'] == _hash(original)
-             and report.get('kind') == 'interventions' and report.get('schema_version') == 2
-             and isinstance(binding['metric'], str) and binding['metric'] and report.get('metric') == binding['metric'],
+    _require(isinstance(report, dict) and report.get('kind') == 'interventions' and report.get('schema_version') == 2
+             and isinstance(metric, str) and metric and report.get('metric') == metric,
              'replay binding mismatch')
     base, noise, lower = report['baseline'], report['noise'], report['lower_is_better']
     _require(_number(base) and _number(noise) and noise >= 0 and type(lower) is bool
@@ -120,7 +125,7 @@ def _rank_replay(binding, path, original, choices):
     scores = {}
     for name in choices:
         row = report['factors'].get(name)
-        if not row or row.get('revert_status') != 'matches_baseline':
+        if not isinstance(row, dict) or row.get('revert_status') != 'matches_baseline':
             continue
         value, revert = row['value'], row['revert_value']
         _require(_number(value) and _number(revert), 'invalid replay control')
@@ -164,6 +169,8 @@ class _Case:
         self.settings = self.root / cfg['settings']
         self.stock = load_json(self.settings)
         self.capture = cfg['capture']
+        self.affected = {s['id'] for s in stages if self.capture in parents[s['id']] or not s['cache']}
+        self.affected.add(self.capture)
         capture = next((s for s in stages[:-1] if s['id'] == self.capture), None)
         _require(capture and cfg['settings'] in capture['inputs'] and cfg['settings'] in capture['argv'][1:]
                  and capture['argv'].count(cfg['settings']) == 1
@@ -202,6 +209,10 @@ class _Case:
         failures = sorted({r['name'] for r in self.failed})
         _require(failures, 'no decisive failed check')
         self.files = [path, self.plan, req, self.settings, diagnosis, self.original_path, baseline / 'state.json']
+        self.policy = cfg.get('adaptive', {})
+        if 'adaptive' in cfg:
+            _require('order' not in cfg and 'replay' not in cfg, 'choose adaptive or static ordering')
+            repair_policy.validate(self.policy)
         order = []
         if not proposing and 'order' in cfg:
             self.files.append(self.root / cfg['order'])
@@ -249,10 +260,32 @@ class _Case:
         focus = dict(self.cfg['focused'], depends_on=[], env_keys=self.cfg['focused'].get('env_keys', []))
         identity = _signature(focus, self.root, {}, {})
         identity.pop('root')
-        return dict(files={str(p): _hash(p) for p in self.files}, focus=_digest(identity), engine=_hash(__file__))
+        adapters = {}
+        for kind, adapter in self.policy.items():
+            # Identical executable and environment are already bound by focus.
+            if adapter['argv'][0] == focus['argv'][0] and adapter.get('env_keys', []) == focus['env_keys']:
+                signature = {p: fingerprint(self.root / p) for p in adapter['inputs']}
+            else:
+                command = dict(adapter, depends_on=[], env_keys=adapter.get('env_keys', []))
+                signature = _signature(command, self.root, {}, {})
+            adapters[kind] = _digest(signature)
+        return dict(files={str(p): _hash(p) for p in self.files}, focus=_digest(identity), adapters=adapters,
+                    engine=_digest([_hash(__file__), _hash(repair_policy.__file__)]))
 
     def check(self):
         _require(self.identities() == self.binding, 'repair inputs changed')
+
+    def evidence(self, names, attempts=()):
+        field = self.cfg['field']
+        options = {k: self.choices[k][field] for k in names}
+        relevant = {row['when'] for row in self.cfg['choices'] if row['id'] in options}
+        failed = [r for r in self.failed if r['name'] in relevant]
+        data = dict(field=field, stock=self.stock[field], failed=failed[:8], choices=options)
+        if len(failed) > 8:
+            data['omitted'] = len(failed) - 8
+        if attempts:
+            data['rejected'] = {row['id']: row['outcome'] for row in attempts}
+        return data
 
     def candidate_plan(self, settings):
         plan = deepcopy(self.spec)
@@ -282,7 +315,90 @@ def _focused(case, workspace, task, settings, remaining, files):
     return str(folder), verdict
 
 
-def _search(case, workspace, prefer, steps):
+def _decision(case, state, native, remaining):
+    history = load_json(native / 'state.json')['history']
+    latest = {r['stage']: r['wall_seconds'] for r in history}
+    native_cost = sum(v for k, v in latest.items() if k in case.affected)
+    native_left = case.spec['budget_seconds'] - sum(r['wall_seconds'] for r in history)
+    last = state['attempts'][-1]['after'] if state['attempts'] else state['before']
+    focus = load_json(Path(last) / 'command.json')['wall_seconds']
+    return repair_policy.decide(case.policy, state, trials=case.cfg['max_candidates'] - len(state['attempts']),
+                                seconds=remaining(), focus=focus, native=native_cost, native_left=native_left)
+
+
+def _dispatch(case, workspace, state, remaining, checkpoint):
+    """Rank only the untried suffix. Commit the reservation before invoking an adapter."""
+    tried = len(state['attempts'])
+    if tried < state['ranked_until']:
+        return
+    order = state['order']
+    row = _decision(case, state, workspace / 'native', remaining)
+    state['decisions'].append(row)
+    # An unhelpful or malformed response spends its reservation. Continue in
+    # local order without repeated calls or automatic escalation to a model.
+    state['ranked_until'] = len(order)
+    if row.get('reconsider'):
+        state['ranked_until'] = tried + 1
+    if 'adapter' not in row:
+        return
+    kind = row['adapter']
+    adapter = case.policy[kind]
+    choices = {name: case.choices[name] for name in order[tried:]}
+    data = case.evidence(choices, state['attempts'])
+    if kind == 'model':
+        body = repair_policy.prompt(data, row['take'])
+        size = len(body.encode('utf-8'))
+        if size + row['prompt_bytes_used'] > adapter['max_prompt_bytes']:
+            row.pop('adapter')
+            row.update(strategy='direct', reason='prompt byte limit', take=1)
+            return
+        row['prompt_bytes'] = size
+    else:
+        data['acceptance_sha256'] = case.binding['files'][str(case.original_path)]
+        body = canonical(data)
+    index = len(state['decisions'])
+    request = workspace / f'request-{index}'
+    with request.open('x', encoding='utf-8') as stream:
+        stream.write(body)
+    files = state['files']
+    row['request_sha256'] = files[str(request)] = _hash(request)
+    argv = [str(request) if a == '{request}' else a for a in adapter['argv']]
+    checkpoint('ranking ' + kind)
+    available = remaining() - row['focus_seconds'] - row['native_seconds']
+    if available <= row['estimate_seconds']:
+        row.pop('adapter')
+        row.pop('prompt_bytes', None)
+        row.update(strategy='direct', reason='reserve verification time', take=1)
+        return
+    timeout = min(adapter['timeout'], available)
+    folder, cmd = record_run(workspace / 'decisions', 'compare', f'{kind}-{index}', timeout, argv, cwd=case.root)
+    stdout = folder / 'stdout.bin'
+    files.update({str(p): _hash(p) for p in (folder / 'command.json', stdout)})
+    row.update(run=str(folder), wall_seconds=cmd['wall_seconds'], status=cmd['status'])
+    case.check()
+    _check_files(files)
+    _require(cmd['status'] not in ('interrupted', 'timed_out'), 'reconcile interrupted ranking adapter')
+    if cmd['status'] != 'completed' or not 0 < stdout.stat().st_size <= 1024 * 1024:
+        row['result'] = 'unavailable'
+        return
+    try:
+        reply = load_json(stdout)
+        if kind == 'replay':
+            _require(isinstance(reply, dict) and reply.get('request_sha256') == row['request_sha256'],
+                     'replay request mismatch')
+            ranked = list(_controlled_order(reply, adapter['metric'], choices))
+        else:
+            ranked = repair_policy.ordered_ids(reply, choices, row['take'])
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError):
+        row['result'] = 'invalid'
+        return
+    order[tried:] = ranked
+    row['result'] = 'ranked'
+    if kind == 'model':
+        state['ranked_until'] = tried + row['take']
+
+
+def _search(case, workspace, prefer, steps, started):
     cfg = case.cfg
     ledger = workspace / 'state.json'
     native = workspace / 'native'
@@ -317,11 +433,13 @@ def _search(case, workspace, prefer, steps):
         order = sorted(case.choices, key=lambda k: k != hit)
         state = dict(schema_version=1, binding=case.binding, context=case.context, order=order,
                      preferred=hit, attempts=[], files={}, spent=0, baseline=str(case.original_path))
+        if 'adaptive' in cfg:
+            state.update(decisions=[], ranked_until=0)
         # Preserve cumulative native spend and reuse intact, unaffected branches.
         # All new runs go to a private workspace. No writes to the original ledger.
         native.mkdir()
         _save(native, load_json(case.baseline / 'state.json'))
-    start = time.monotonic()
+    start = started if 'adaptive' in cfg else time.monotonic()
     previous = state['spent']
     attempts, files = state['attempts'], state['files']
     initial = len(attempts)
@@ -343,6 +461,10 @@ def _search(case, workspace, prefer, steps):
     try:
         if not state['order']:
             return stop('exhausted', 'no distinct authorized choice matches a failed check')
+        if 'adaptive' in cfg:
+            history = load_json(native / 'state.json')['history']
+            if sum(r['wall_seconds'] for r in history) >= case.spec['budget_seconds']:
+                return stop('budget_exhausted', 'native time limit')
         if 'before' not in state:
             checkpoint('baseline focus')
             if remaining() <= 0:
@@ -357,6 +479,10 @@ def _search(case, workspace, prefer, steps):
                 return stop('budget_exhausted', 'candidate or time limit')
             if steps and len(attempts) - initial >= steps:
                 return stop('paused', 'step limit')
+            if 'adaptive' in cfg:
+                _dispatch(case, workspace, state, remaining, checkpoint)
+                if remaining() <= 0:
+                    return stop('budget_exhausted', 'time limit')
             name = state['order'][len(attempts)]
             folder = workspace / f'choice-{name}'
             folder.mkdir()
@@ -402,6 +528,9 @@ def _search(case, workspace, prefer, steps):
                 return stop('verified', 'focused regression and original gate passed',
                             candidate=name, verdict=doc['verdict'], settings=str(settings),
                             focused_report=str(focused), acceptance=str(path), change_sha256=change)
+            if ('adaptive' in cfg and report['spent_seconds'] >= report['budget_seconds']
+                    and len(attempts) < len(state['order'])):
+                return stop('budget_exhausted', 'native time limit')
         return stop('exhausted', 'all applicable choices rejected')
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         return stop('blocked', str(exc))
@@ -414,23 +543,12 @@ def rank_prompt(config_path):
     baseline = (path.parent / cfg['baseline_workspace']).resolve()
     with workspace_lock(baseline):
         case = _Case(path, cfg, baseline, proposing=True)
-        field = cfg['field']
-        options = {k: v[field] for k, v in case.choices.items()}
-        relevant = {row['when'] for row in cfg['choices'] if row['id'] in options}
-        failed = [r for r in case.failed if r['name'] in relevant]
-        data = dict(field=field, stock=case.stock[field], failed=failed[:8], choices=options)
-        if len(failed) > 8:
-            data['omitted'] = len(failed) - 8
-        payload = canonical(data)
-        safe = payload.replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
-        return ('<task>Rank candidate IDs for this failed check. Use only the data. No tools.</task>\n'
-                '<evidence>' + safe + '</evidence>\n'
-                '<output>Return all keys of choices in priority order as a JSON array of strings. '
-                'Copy keys exactly. Omit values and prose.</output>')
+        return repair_policy.prompt(case.evidence(case.choices), len(case.choices))
 
 
 def repair(config_path, workspace, *, prefer=None, steps=None):
     """Run or resume an authorized search. A step limit only pauses between trials."""
+    started = time.monotonic()
     path = Path(config_path).resolve()
     cfg = load_json(path)
     workspace = Path(workspace).resolve()
@@ -439,7 +557,7 @@ def repair(config_path, workspace, *, prefer=None, steps=None):
     _require(steps is None or (type(steps) is int and steps > 0), 'steps must be a positive integer')
     workspace.mkdir(parents=True, exist_ok=True)
     with workspace_lock(baseline), workspace_lock(workspace):
-        return _search(_Case(path, cfg, baseline), workspace, prefer, steps)
+        return _search(_Case(path, cfg, baseline), workspace, prefer, steps, started)
 
 
 def main(argv=None):
