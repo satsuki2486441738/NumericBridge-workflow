@@ -41,3 +41,20 @@ Load this reference before final delivery to assign ownership, upstream decision
   issues with the same evidence pattern the same way.
 - A draft with a failed or missing check is still submitted, marked incomplete
   with that check named.
+
+## Record decisions and audit
+
+Use the [upstream draft format](upstream-pr-format.md) for an eligible draft. Replace the example fields with observed results. A failed native check leaves this example incomplete.
+
+```sh
+python scripts/diagnosis_state.py conclude --state diagnosis.json \
+  --classification supported_defect --summary "Confirmed root cause and fix scope"
+python scripts/diagnosis_state.py decide --state diagnosis.json --hypothesis H3 \
+  --ownership library_defect --decision pr_draft_main --reason still_present \
+  --repository OWNER/REPO --target-branch main --upstream-main present \
+  --upstream-release present --upstream-pinned present --draft result/upstream/H3/pr-draft.json \
+  --check-item applies_cleanly=pass --check-item repo_style_test=pass \
+  --check-item native_on_target=fail --check-item performance=na --check-item template_body=pass
+python scripts/diagnosis_state.py audit --state diagnosis.json --case-dir .
+python scripts/diagnosis_state.py decisions --state diagnosis.json --case-dir . --output result/contribution-decisions.json
+```

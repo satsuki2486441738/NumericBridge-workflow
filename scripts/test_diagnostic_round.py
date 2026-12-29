@@ -117,6 +117,276 @@ def ledger(*checks, cap=120, count=4):
                 accelerator_seconds_limit=cap, check_limit=count, checks=list(checks))
 
 
+localizer = import_module('skills.precision-repair.scripts.localize')
+replay = import_module('skills.precision-repair.scripts.replay')
+
+
+class OfflineControlTests(unittest.TestCase):
+    def test_identical_vectors_have_zero_distance_even_with_irrational_norms(self):
+        import numpy as np
+        a = np.asarray([[1., 2.]])
+        self.assertEqual(replay.distance(a, a.copy()), 0.0)
+        self.assertEqual(localizer.from_arrays(dict(x=a), dict(x=a), ['x'])['next']['action'], 'none')
+
+    def test_first_drop_uses_the_original_prefix_at_one_ulp(self):
+        import math
+        import statistics
+        prior = [.999, .998, .9991, .9988]
+        cutoff = statistics.fmean(prior) - 3 * statistics.stdev(prior)
+        for final in (math.nextafter(cutoff, 0.), cutoff, math.nextafter(cutoff, 1.)):
+            rows = [dict(name=str(i), c_out=v) for i, v in enumerate(prior + [final])]
+            report = localizer.localize(rows)
+            first = [c['name'] for c in report['candidates'] if 'first_drop' in c['reason']]
+            self.assertEqual(first, ['4'] if final < cutoff else [])
+
+    def test_decimal_noise_tie_and_next_representable_drop(self):
+        import math
+        for noise in (.001, .01, .1):
+            rows = [dict(name=str(i), c_out=1.) for i in range(3)]
+            rows.append(dict(name='limit', c_out=1 - noise, noise=noise))
+            self.assertEqual(localizer.localize(rows)['next']['action'], 'none')
+            rows[-1]['c_out'] = math.nextafter(1 - noise, 0)
+            self.assertEqual(localizer.localize(rows)['next']['boundary'], 'limit')
+
+    def test_bad_mask_values_are_not_truthy_tokens(self):
+        import numpy as np
+        a = np.eye(2)
+        for mask in ([1., np.nan], [1, 2]):
+            with self.assertRaises(ValueError):
+                replay.distance(a, a, mask)
+            with self.assertRaises(ValueError):
+                localizer.from_arrays(dict(x=a), dict(x=a), ['x'], mask=mask)
+
+    def test_first_drop_inside_repeat_variation_does_not_request_a_replay(self):
+        rows = [dict(name=str(i), c_out=1.) for i in range(3)]
+        rows.append(dict(name='noise', c_out=.999, noise=.006, children=['diagnostic']))
+        self.assertEqual(localizer.localize(rows)['next']['action'], 'none')
+        rows.append(dict(name='signal', c_out=.8, noise=.006))
+        report = localizer.localize(rows)
+        self.assertEqual(report['next']['boundary'], 'signal')
+        self.assertEqual([r['reason'] for r in report['candidates']], ['largest_growth+first_drop'])
+        with self.assertRaises(ValueError):
+            localizer.localize(rows, noise={'noise': -1})
+
+    def test_repeat_coverage_selection_and_mask_must_match(self):
+        import numpy as np
+        first = dict(block=np.eye(2), __tokens__=np.array([1, 3]))
+        for repeat in [dict(__tokens__=first['__tokens__']), dict(block=first['block']),
+                       first | dict(__tokens__=np.array([3, 1]))]:
+            with self.subTest(repeat=repeat), self.assertRaises(ValueError):
+                localizer.from_arrays(first, first, ['block'], repeats=[(first, repeat)])
+        for other in [dict(block=first['block']), first | dict(block=np.ones((2, 1, 2))),
+                      first | dict(block=np.array([[1., 0.], [0., float('nan')]]))]:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                localizer.from_arrays(first, other, ['block'])
+        with self.assertRaises(ValueError):
+            localizer.from_arrays(first, first, ['block'], mask=[True])
+
+    def test_no_evidence_is_not_zero_distance(self):
+        import numpy as np
+        for b, mask in [(np.eye(2), [False, False]), (np.eye(2), [True]),
+                        (np.array([[1., 0.], [0., np.nan]]), None),
+                        (np.array([[1., 0.], [0., 0.]]), None)]:
+            with self.subTest(mask=mask), self.assertRaises(ValueError):
+                replay.distance(np.eye(2), b, mask)
+
+    def test_cross_requires_both_independent_self_controls(self):
+        import numpy as np
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for side, x in (('t', np.eye(2)), ('i', np.eye(2)[::-1])):
+                np.save(root / (side + '.npy'), x)
+                np.save(root / (side + '-capture.npy'), x)
+            spec = dict(outputs={'T(xT)': 't.npy', 'I(xT)': 'i.npy', 'T(xI)': 't.npy', 'I(xI)': 'i.npy'})
+            controls = dict(T=['t.npy', 't-capture.npy'], I=['i.npy', 'i-capture.npy'])
+            for value in ({}, dict(T=controls['T']), controls | dict(T=['t.npy', './t.npy'])):
+                result = replay.cross_replay(spec | dict(self=value), root)
+                self.assertEqual(result['labels'], ['replay_invalid'])
+                self.assertIn('self', result['next'])
+            result = replay.cross_replay(spec | dict(self=controls), root)
+            self.assertEqual(result['label'], 'local_source_candidate')
+            np.save(root / 'mid.npy', np.ones((2, 2)))
+            tied = replay.cross_replay(spec | dict(self=controls, reference=dict(xT='mid.npy')), root)
+            self.assertIsNone(tied['reference_deviation']['xT']['farther'])
+            for invalid in [0, float('nan'), -1, True]:
+                with self.assertRaises(ValueError):
+                    replay.cross_replay(spec | dict(self=controls, k=invalid), root)
+
+    def test_summary_keeps_budget_blockers_jobs_and_probe_failures(self):
+        tap = check('pilot', 'probe', phase='finished', estimate=5, actual_accelerator_seconds=3,
+                    evidence=['tap.json'], outcome='match', probe_control=probe(tapped='changed'))
+        result = rounds.next_action(ledger(
+            tap, check('bad', depends_on=['pilot']),
+            check('job', 'native', phase='running', estimate=50, job_receipt='pid.json'),
+            check('ready'), check('costly', 'native', estimate=100)))
+        compact = rounds.summary(result)
+        self.assertNotIn('settled', compact)
+        self.assertEqual(compact['unusable'][0]['reasons'], ['endpoint_changed'])
+        for field in ('action', 'budget', 'jobs', 'independent_check', 'original_verdict', 'deferred'):
+            self.assertEqual(compact[field], result[field])
+        self.assertEqual(result['settled'][0]['evidence'], ['tap.json'])
+
+
+class ReplayRoundTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.state = self.root / 'progress.json'
+        self.acceptance = compare.evaluate([('dist', scalars(js_mean=.1))])
+        self.write('acceptance.json', self.acceptance)
+        np.savez(self.root / 'operands.npz', x=np.eye(2), y=np.eye(2)[::-1],
+                 stock_a=np.eye(2), stock_b=np.eye(2)[::-1])
+        x, y = 'operands.npz:x', 'operands.npz:y'
+        self.spec = dict(outputs={'T(xT)': x, 'I(xT)': x, 'T(xI)': y, 'I(xI)': y},
+                         self={'T': [x, 'operands.npz:stock_a'], 'I': [y, 'operands.npz:stock_b']})
+        self.write('up.json', self.spec)
+        changed = self.spec['outputs'] | {'I(xT)': y, 'T(xI)': x}
+        self.write('leaf.json', self.spec | dict(outputs=changed))
+        self.up = check('up', cross_replay='up.json')
+        self.leaf = check('leaf', cross_replay='leaf.json', depends_on=['up'])
+        self.plan = ledger(self.up, self.leaf, check('untouched', cross_replay='missing.json'))
+        self.write('round.json', self.plan)
+
+    def write(self, name, doc):
+        (self.root / name).write_text(json.dumps(doc))
+
+    def invoke(self, *, code=0):
+        script = Path(rounds.__file__).with_name('replay_round.py')
+        run = subprocess.run([sys.executable, '-IB', str(script), '--input', 'round.json', '--state', self.state.name],
+                             cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(run.returncode, code, run.stderr or run.stdout)
+        return json.loads(run.stdout)
+
+    def test_two_controls_stop_on_candidate_resume_and_preserve_full_ledger(self):
+        before = (self.root / 'round.json').read_bytes()
+        result = self.invoke()
+        self.assertEqual([r['id'] for r in result['recorded']], ['up', 'leaf'])
+        self.assertEqual((result['action'], result['reason'], result['check_id']),
+                         ('review', 'local_source_candidate', 'leaf'))
+        self.assertEqual(result['original_verdict'], 'fail')
+        saved = self.state.read_bytes()
+        doc = json.loads(saved)
+        self.assertEqual([c.get('outcome') for c in doc['checks']], ['mismatch', 'match', None])
+        self.assertEqual(doc['checks'][1]['replay_report']['metrics']['S_I'], 1.)
+        self.assertEqual(rounds.next_action(doc)['action'], 'review')
+        self.assertEqual(rounds.next_action(doc)['check_id'], 'leaf')
+        again = self.invoke()
+        self.assertEqual(again, result | dict(recorded=[]))
+        self.assertEqual(self.state.read_bytes(), saved)
+        self.assertEqual((self.root / 'round.json').read_bytes(), before)
+
+    def test_never_reuses_changed_inputs_or_edited_results(self):
+        self.invoke()
+        before = self.state.read_bytes()
+        for name in ('round.json', 'acceptance.json', 'operands.npz', 'up.json', 'leaf.json'):
+            path = self.root / name
+            original = path.read_bytes()
+            path.write_bytes(original + b' ')
+            self.assertIn('changed', self.invoke(code=2)['reason'])
+            self.assertEqual(self.state.read_bytes(), before)
+            path.write_bytes(original)
+        altered = json.loads(before)
+        altered['checks'][0]['replay_report']['label'] = 'local_source_candidate'
+        self.write(self.state.name, altered)
+        self.invoke(code=2)
+        self.assertEqual(json.loads(self.state.read_bytes()), altered)
+
+    def test_unusable_or_missing_controls_cannot_unlock_a_child(self):
+        for filename, data in [('up.json', self.spec | dict(self={})), ('missing.json', None),
+                               ('up.json', self.spec | dict(outputs={}))]:
+            if data is not None:
+                self.write(filename, data)
+            self.write('round.json', ledger(self.up | dict(cross_replay=filename), self.leaf))
+            result = self.invoke()
+            self.assertEqual((result['action'], result['check_id']), ('review', 'up'))
+            self.assertEqual(result['budget']['checks_finished'], 1)
+            self.assertEqual(result['unusable'][0]['id'], 'up')
+            self.assertEqual(result['deferred'], [dict(id='leaf', reason='unusable_dependency', dependencies=['up'])])
+            self.assertEqual(self.invoke()['recorded'], [])
+            self.state.unlink()
+
+    def test_no_signal_and_mixed_local_effects_stop_for_review(self):
+        x, y = 'operands.npz:x', 'operands.npz:y'
+        same = self.spec | dict(outputs={k: x for k in self.spec['outputs']},
+                                self={s: [x, 'operands.npz:stock_a'] for s in 'TI'})
+        self.write('up.json', same)
+        result = self.invoke()
+        self.assertEqual((result['action'], result['reason']), ('review', 'not_reproduced'))
+        self.assertEqual(result['budget']['checks_finished'], 1)
+        self.state.unlink()
+
+        import numpy as np
+        np.save(self.root / 'near.npy', np.eye(2) + .1 * np.eye(2)[::-1])
+        mixed = self.spec | dict(outputs=self.spec['outputs'] | {'I(xT)': 'near.npy'})
+        self.write('up.json', mixed)
+        self.assertEqual(self.invoke()['reason'], 'mixed_effect')
+        self.assertEqual(self.invoke()['budget']['checks_finished'], 1)
+        self.state.unlink()
+        amplified = self.spec | dict(inputs={'xT': x, 'xI': 'near.npy'})
+        self.write('up.json', amplified)
+        self.assertEqual(self.invoke()['reason'], 'amplification_supported')
+        self.assertEqual(self.invoke()['recorded'], [])
+
+    def test_inflight_reservation_survives_interruption(self):
+        from unittest.mock import patch
+        runner = import_module('skills.precision-repair.scripts.replay_round')
+        with patch.object(runner, '_cross', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runner.run(self.root / 'round.json', self.state)
+        before = self.state.read_bytes()
+        result = self.invoke()
+        self.assertEqual(result['action'], 'reconcile_running')
+        self.assertEqual([j['id'] for j in result['jobs']], ['up'])
+        self.assertEqual(result['recorded'], [])
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_zero_effect_probe_failure_and_after_are_diagnostic_only(self):
+        tap = check('tap', 'probe', phase='finished', estimate=2, actual_accelerator_seconds=1,
+                    evidence=['pilot.json'], outcome='match', probe_control=probe(tapped='wrong'))
+        self.write('round.json', ledger(tap, self.up | dict(depends_on=['tap']), self.leaf,
+                                        self.up | dict(after=['tap'], id='debug', fingerprint=digest('debug'))))
+        result = self.invoke()
+        self.assertEqual(result['check_id'], 'debug')
+        self.assertEqual(result['recorded'], [])
+        self.assertEqual(result['unusable'][0]['reasons'], ['endpoint_changed'])
+        self.assertFalse(self.state.exists())
+
+    def test_existing_reservations_non_replay_checks_and_caps_are_barriers(self):
+        active = check('active', 'native', estimate=4, phase='running', job_receipt='job.json')
+        for doc, action in [(ledger(active, self.up), 'reconcile_running'),
+                            (ledger(check('native', 'native', estimate=4), self.up), 'run_check'),
+                            (ledger(check('manual'), self.up), 'run_check'),
+                            (ledger(self.up, count=1) | dict(prior_checks=1), 'summarize')]:
+            self.write('round.json', doc)
+            result = self.invoke()
+            self.assertEqual(result['action'], action)
+            self.assertEqual(result['recorded'], [])
+            self.assertFalse(self.state.exists())
+        self.write('round.json', ledger(self.up, self.leaf, count=1))
+        limited = self.invoke()
+        self.assertEqual(limited['action'], 'summarize')
+        self.assertEqual(limited['budget']['checks_finished'], 1)
+        self.assertEqual(limited['deferred'], [dict(id='leaf', reason='budget')])
+
+    def test_identical_fingerprints_are_charged_once_and_must_agree_on_spec(self):
+        alias = self.up | dict(id='alias')
+        self.write('round.json', ledger(self.up, alias | dict(cross_replay='leaf.json')))
+        self.invoke(code=2)
+        self.assertFalse(self.state.exists())
+        self.write('round.json', ledger(self.up, alias, self.leaf | dict(depends_on=['alias'])))
+        result = self.invoke()
+        self.assertEqual(result['budget']['checks_finished'], 2)
+        self.assertEqual(result['reused'], [dict(id='alias', source='up')])
+
+    def test_original_exact_or_missing_evidence_blocks_offline_attribution(self):
+        for update in (dict(passed=True), dict(verdict='gap'), dict(route='deliver'),
+                       dict(exact=[dict(result='fail')]), dict(unavailable=['masks']), dict(checks=[])):
+            self.write('acceptance.json', self.acceptance | update)
+            self.invoke(code=2)
+            self.assertFalse(self.state.exists())
+
+
 class DiagnosisCommandTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()

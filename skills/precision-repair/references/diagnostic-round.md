@@ -3,9 +3,11 @@
 Use [diagnostic_round.py](../scripts/diagnostic_round.py) to make repeatable launch/stop decisions when original acceptance has not passed. Keep the ledger beside `diagnosis.json` (which still owns hypotheses, findings, and draft decisions). Never use the ledger to launch jobs or alter the original verdict.
 
 ```sh
-python scripts/diagnostic_round.py round --input diagnostic-round.json
+python scripts/diagnostic_round.py round --input diagnostic-round.json --summary
 python scripts/diagnostic_round.py probe --input probe-control.json
 ```
+
+Use `--summary` for repeated decisions. It omits settled history and retains the action, budget, jobs, deferred and reused checks, unusable IDs and failed pilot reasons. Omit it to recover every decision and reference. [Saved cross-replays](offline-replay.md) can advance in one process with the same scheduler.
 
 ## Plan, spend and resume
 
@@ -53,6 +55,7 @@ Save this object to a JSON file and pass its file path to `diagnosis_state.py in
 - `run_check` recommends the first eligible `planned` check by default. Update state upon launch.
 - For equally useful alternatives, `least_accelerator` minimizes estimated accelerator-seconds among eligible checks. It also ranks independent work during reconciliation. Ties keep ledger order. Inspect `selection.eligible` and `selection.estimated_accelerator_seconds`. Estimates do not predict wall time or diagnostic value. Keep declared order when a particular check is more decisive.
 - `reconcile_running` reconciles active jobs without authorizing duplicate launches.
+- `review` pauses a saved replay sequence at the named check. Inspect its evidence before continuing.
 - `summarize` requests either the supported boundary or a new discriminating check.
 - `deliver_bounded` requires zero running/eligible checks plus explicit evidence, limits, and restart condition. Put diagnostic-only/unusable results in fault notes, **never** in `bounded_delivery.evidence` for original attribution.
 - Verify all open hypotheses via `diagnosis_state.py audit` (this ledger does not replace it). Bounded findings never alter the original verdict or fabricate one for a native failure; claiming a pass requires rerunning acceptance on the original supported workload.

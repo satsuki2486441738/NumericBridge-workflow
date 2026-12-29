@@ -16,6 +16,7 @@ Growth G = C_in - C_out (signed). Candidates:
   largest_growth  boundaries with G > 0 ordered by G (only G > noise when noise is given)
   first_drop      first boundary k with >= 3 predecessors and
                   C_out[k] < mean(C_out[:k]) - t * stdev(C_out[:k]) (t=3; predecessors only)
+                  and 1-C_out[k] above the measured repeat noise when available
 Error is not assumed monotone; there is no bisection. Next action: when the top
 candidate declares children, capture those children (feed module paths to
 msprobe_capture.plan_modules); otherwise cross-replay that boundary (replay.py).
@@ -47,10 +48,47 @@ def _load(path):
         return json.load(stream)
 
 
+def _above_noise(row, start):
+    # Compare the measured difference and the corresponding cosine cutoff.
+    # 1 - 0.999 rounds above 0.001 even at the exact declared cutoff.
+    noise, end = row.get('noise', 0.0), row['c_out']
+    return start - end > noise and end < start - noise
+
+
+def _first_drop(rows, t):
+    # Floats have power-of-two denominators. Keep the two prefix sums exact
+    # with a common scale, even when all cosines are very close to one.
+    total, squares, scale = 0, 0, 1
+    for n, row in enumerate(rows):
+        value = row['c_out']
+        if n >= 3 and _above_noise(row, 1.0):
+            mean = (total / scale) / n
+            variance = (n * squares - total * total) / (n * (n - 1) * scale * scale)
+            # Screen conservatively, then use the original statistics functions
+            # on a possible drop to preserve the strict comparison at ties.
+            if value < mean - t * math.nextafter(math.sqrt(variance), 0.0):
+                prior = [r['c_out'] for r in rows[:n]]
+                bound = statistics.fmean(prior) - t * statistics.stdev(prior)
+                if value < bound:
+                    return dict(name=row['name'], reason='first_drop', c_out=value, bound=bound)
+        num, den = value.as_integer_ratio()
+        if den > scale:
+            factor = den // scale
+            total *= factor
+            squares *= factor * factor
+            scale = den
+        scaled = num * (scale // den)
+        total += scaled
+        squares += scaled * scaled
+    return None
+
+
 def localize(boundaries, t=3.0, noise=None):
     """boundaries: ordered list of dicts with name, c_out, optional c_in/noise/children/per_token."""
     if not isinstance(boundaries, list) or not boundaries:
         raise ValueError('ordered nonempty boundaries required')
+    if type(t) not in (int, float) or not math.isfinite(t) or t < 0:
+        raise ValueError('t must be finite and nonnegative')
     rows, previous = [], 1.0
     names = set()
     for b in boundaries:
@@ -60,25 +98,21 @@ def localize(boundaries, t=3.0, noise=None):
         names.add(name)
         c_out = b.get('c_out')
         c_in = b.get('c_in', previous)
-        if not all(type(v) in (int, float) and math.isfinite(v) for v in (c_in, c_out)):
-            raise ValueError(name + ': finite c_in/c_out required')
+        if not all(type(v) in (int, float) and -1 <= v <= 1 for v in (c_in, c_out)):
+            raise ValueError(name + ': cosine must be in [-1, 1]')
         row = dict(name=name, c_in=float(c_in), c_out=float(c_out), growth=float(c_in) - float(c_out))
         for key in ('noise', 'children', 'per_token'):
             if key in b:
                 row[key] = b[key]
         if noise and name in noise:
             row['noise'] = noise[name]
+        if 'noise' in row and (type(row['noise']) not in (int, float) or not 0 <= row['noise'] <= 2):
+            raise ValueError(name + ': repeat noise must be in [0, 2]')
         rows.append(row)
         previous = float(c_out)
-    growth = sorted((r for r in rows if r['growth'] > r.get('noise', 0.0)), key=lambda r: -r['growth'])
+    growth = sorted((r for r in rows if _above_noise(r, r['c_in'])), key=lambda r: -r['growth'])
     candidates = [dict(name=r['name'], reason='largest_growth', growth=r['growth']) for r in growth[:5]]
-    first_drop = None
-    for k in range(3, len(rows)):
-        prior = [r['c_out'] for r in rows[:k]]
-        bound = statistics.fmean(prior) - t * statistics.stdev(prior)
-        if rows[k]['c_out'] < bound:
-            first_drop = dict(name=rows[k]['name'], reason='first_drop', c_out=rows[k]['c_out'], bound=bound)
-            break
+    first_drop = _first_drop(rows, t)
     if first_drop:
         if candidates and candidates[0]['name'] == first_drop['name']:
             candidates[0]['reason'] = 'largest_growth+first_drop'
@@ -103,20 +137,32 @@ def localize(boundaries, t=3.0, noise=None):
 
 def _token_cosines(a, b, mask):
     import numpy as np
-    a = np.asarray(a, dtype=np.float64).reshape(a.shape[0], -1)
-    b = np.asarray(b, dtype=np.float64).reshape(b.shape[0], -1)
-    if a.shape != b.shape:
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    if a.shape != b.shape or not a.ndim or not a.size:
         raise ValueError('boundary shapes differ')
+    a, b = a.reshape(a.shape[0], -1), b.reshape(b.shape[0], -1)
     if mask is not None:
+        mask = np.asarray(mask)
+        if mask.shape != (a.shape[0],) or not ((mask == 0) | (mask == 1)).all():
+            raise ValueError('need a binary mask matching the token axis')
         index = np.flatnonzero(mask)
         a, b = a[index], b[index]
     else:
         index = np.arange(a.shape[0])
     na, nb = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
+    if not np.isfinite(na).all() or not np.isfinite(nb).all():
+        raise ValueError('nonfinite boundary norm')
+    if not np.array_equal(na > 0, nb > 0):
+        raise ValueError('zero-norm token on only one side')
     valid = (na > 0) & (nb > 0)
     if not valid.any():
         raise ValueError('no tokens with nonzero norm')
-    cos = np.clip((a[valid] * b[valid]).sum(axis=1) / (na[valid] * nb[valid]), -1, 1)
+    if np.array_equal(a, b):
+        cos = np.ones(valid.sum())
+    else:
+        cos = np.clip((a[valid] * b[valid]).sum(axis=1) / (na[valid] * nb[valid]), -1, 1)
+        if not np.isfinite(cos).all():
+            raise ValueError('nonfinite boundary cosine')
     worst = int(np.argmin(cos))
     return dict(mean=float(cos.mean()), p1=float(np.quantile(cos, 0.01)), min=float(cos[worst]),
                 worst_token=int(index[valid][worst]), tokens=int(valid.sum()), zero_norm_tokens=int((~valid).sum()))
@@ -128,21 +174,27 @@ def from_arrays(side_a, side_b, order, mask=None, t=3.0, repeats=()):
     repeats: (side_arrays, repeat_arrays) pairs giving per-boundary repeat noise.
     """
     import numpy as np
-    if '__tokens__' in side_a and '__tokens__' in side_b and not np.array_equal(side_a['__tokens__'], side_b['__tokens__']):
-        raise ValueError('sides captured different token selections')
+    repeats = tuple(repeats)
+    tokens = side_a.get('__tokens__')
+    for other in (side_b, *(part for pair in repeats for part in pair)):
+        if not np.array_equal(tokens, other.get('__tokens__')):
+            raise ValueError('sides or repeats captured different token selections')
     entries = [o if isinstance(o, dict) else dict(name=o) for o in order]
     boundaries = []
     for entry in entries:
         name = entry['name']
         if name not in side_a or name not in side_b:
             raise ValueError('missing boundary array: ' + name)
+        if tokens is not None and len(tokens) != len(side_a[name]):
+            raise ValueError('token selection does not cover boundary: ' + name)
         per_token = _token_cosines(side_a[name], side_b[name], mask)
         row = {**{k: v for k, v in entry.items() if k in ('name', 'children', 'noise')},
                'c_out': per_token['mean'], 'per_token': per_token}
-        noise = [1 - _token_cosines(base[name], repeat[name], mask)['mean'] for base, repeat in repeats
-                 if name in base and name in repeat]
-        if noise:
-            row['noise'] = max(0.0, max(noise))
+        for base, repeat in repeats:
+            if name not in base or name not in repeat:
+                raise ValueError('missing repeat boundary: ' + name)
+            measured = 1 - _token_cosines(base[name], repeat[name], mask)['mean']
+            row['noise'] = max(row.get('noise', 0.0), measured)
         boundaries.append(row)
     return localize(boundaries, t)
 
@@ -171,7 +223,7 @@ def main(argv=None):
             mask = None
             if args.mask:
                 loaded = np.load(args.mask)
-                mask = (loaded[loaded.files[0]] if hasattr(loaded, 'files') else loaded).astype(bool)
+                mask = loaded[loaded.files[0]] if hasattr(loaded, 'files') else loaded
             load = lambda p: dict(np.load(p)) if p else None
             a, b = load(args.side_a), load(args.side_b)
             repeats = [(base, load(path)) for base, path in ((a, args.noise_a), (b, args.noise_b)) if path]

@@ -17,12 +17,13 @@ P is a .npy path or "file.npz:array"; relative paths resolve from the spec.
 Metrics: R_T, R_I = self-replay distance; S_T = d(T(xT),I(xT)), S_I = d(T(xI),I(xI));
 P_T = d(T(xT),T(xI)), P_I = d(I(xT),I(xI)); C_in = d(xT,xI); C_natural = d(T(xT),I(xI));
 gain_T, gain_I = P / C_in. Noise floor n = max(R_T, R_I).
-Labels, in order: replay_invalid if max(R) > 0.5*C_natural and C_natural > 0
+Labels, in order: replay_invalid for a missing or aliased self control, or
+if max(R) > 0.5*C_natural and C_natural > 0
 (self-replay error comparable to the effect); not_reproduced if C_natural <= k*n;
 local_source_candidate if max(S) > k*n and max(S) >= 0.5*C_natural;
 propagation_candidate otherwise. amplification_supported is added when a gain > 2.
 With a reference, deviation_T/deviation_I = d(output, reference) name the side
-farther from the reference on each input.
+farther from the reference on each input (null on a tie).
 
 perturb spec: {"alphas":[0,0.25,0.5,1], "T":[P per alpha], "I":[P per alpha],
   optional "mask", "k"}; outputs at x_alpha = xT + alpha*(xI - xT). Reports
@@ -49,12 +50,17 @@ from pathlib import Path
 import sys
 
 
-def _array(ref, base):
-    import numpy as np
+def _source(ref, base):
     path, name = str(ref), ''
     if '.npz:' in path:
         path, name = path.rsplit(':', 1)
     path = Path(path) if Path(path).is_absolute() else Path(base) / path
+    return path, name
+
+
+def _array(ref, base):
+    import numpy as np
+    path, name = _source(ref, base)
     if path.suffix == '.npz':
         with np.load(path) as data:
             return np.asarray(data[name] if name else data[data.files[0]])
@@ -68,25 +74,40 @@ def distance(u, v, mask=None):
     v = np.asarray(v, dtype=np.float64)
     if u.shape != v.shape:
         raise ValueError(f'shape mismatch {u.shape} vs {v.shape}')
+    if not u.ndim or not u.size:
+        raise ValueError('need at least one token')
     u = u.reshape(1, -1) if u.ndim == 1 else u.reshape(u.shape[0], -1)
     v = v.reshape(1, -1) if v.ndim == 1 else v.reshape(v.shape[0], -1)
     if mask is not None:
-        u, v = u[np.asarray(mask, dtype=bool)], v[np.asarray(mask, dtype=bool)]
+        mask = np.asarray(mask)
+        if mask.shape != (len(u),) or not ((mask == 0) | (mask == 1)).all() or not mask.any():
+            raise ValueError('a binary mask must select tokens on the paired token axis')
+        mask = mask.astype(bool, copy=False)
+        u, v = u[mask], v[mask]
     nu, nv = np.linalg.norm(u, axis=1), np.linalg.norm(v, axis=1)
+    if not np.isfinite(nu).all() or not np.isfinite(nv).all():
+        raise ValueError('nonfinite replay norm')
+    if not np.array_equal(nu > 0, nv > 0):
+        raise ValueError('zero-norm token on only one side')
     ok = (nu > 0) & (nv > 0)
     if not ok.any():
-        both_zero = (nu == 0) & (nv == 0)
-        if both_zero.all():
-            return 0.0
         raise ValueError('no tokens with nonzero norm on both sides')
+    if np.array_equal(u, v):
+        return 0.0
     cos = np.clip((u[ok] * v[ok]).sum(axis=1) / (nu[ok] * nv[ok]), -1, 1)
+    if not np.isfinite(cos).all():
+        raise ValueError('nonfinite replay cosine')
     return float(max(0.0, 1.0 - cos.mean()))
 
 
-def cross_replay(spec, base='.'):
-    get = lambda ref: _array(ref, base)
-    mask = get(spec['mask']).astype(bool) if spec.get('mask') else None
+def cross_replay(spec, base='.', *, reader=None):
+    def get(ref):
+        return reader(ref) if reader else _array(ref, base)
+
+    mask = get(spec['mask']) if spec.get('mask') else None
     k = spec.get('k', 3)
+    if type(k) not in (float, int) or not math.isfinite(k) or k <= 0:
+        raise ValueError('k must be finite and positive')
     o = {key: get(spec['outputs'][key]) for key in ('T(xT)', 'T(xI)', 'I(xT)', 'I(xI)')}
     d = lambda a, b: distance(a, b, mask)
     m = dict(S_T=d(o['T(xT)'], o['I(xT)']), S_I=d(o['T(xI)'], o['I(xI)']),
@@ -94,12 +115,26 @@ def cross_replay(spec, base='.'):
              C_natural=d(o['T(xT)'], o['I(xI)']))
     if spec.get('inputs'):
         m['C_in'] = distance(get(spec['inputs']['xT']), get(spec['inputs']['xI']), mask)
+    missing = []
     for side in ('T', 'I'):
         pair = (spec.get('self') or {}).get(side)
-        m['R_' + side] = d(get(pair[0]), get(pair[1])) if pair else None
-    noise = max([m[r] for r in ('R_T', 'R_I') if m[r] is not None], default=0.0)
+        m['R_' + side] = None
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            missing.append(side)
+            continue
+        (a, key_a), (b, key_b) = (_source(ref, base) for ref in pair)
+        if a.samefile(b) and (not key_a or not key_b or key_a == key_b):
+            missing.append(side)
+            continue
+        own, captured = get(pair[0]), get(pair[1])
+        if own.shape != o[f'{side}(x{side})'].shape:
+            raise ValueError('self-replay shape does not match the native output')
+        m['R_' + side] = d(own, captured)
+    noise = None if missing else max(m['R_T'], m['R_I'])
     S, nat = max(m['S_T'], m['S_I']), m['C_natural']
-    if m['R_T'] is not None and m['R_I'] is not None and nat > 0 and noise > 0.5 * nat:
+    if missing:
+        label, nxt = 'replay_invalid', 'supply independent self-replay and capture for ' + ', '.join(missing)
+    elif nat > 0 and noise > 0.5 * nat:
         label, nxt = 'replay_invalid', 'check capture boundary, state restoration and runtime dispatch on the side with larger R'
     elif nat <= k * noise:
         label, nxt = 'not_reproduced', 'the natural difference is within self-replay noise at this boundary; check upstream boundaries'
@@ -111,25 +146,25 @@ def cross_replay(spec, base='.'):
     gains = {}
     if m.get('C_in'):
         gains = {side: m['P_' + side] / m['C_in'] for side in ('T', 'I')}
-        if max(gains.values()) > 2:
+        if label in ('local_source_candidate', 'propagation_candidate') and max(gains.values()) > 2:
             labels.append('amplification_supported')
     result = dict(kind='cross_replay', schema_version=1, metrics=m, noise_floor=noise, k=k, gains=gains,
                   label=label, labels=labels, next=nxt)
-    if not (m['R_T'] is not None and m['R_I'] is not None):
-        result['warning'] = 'self-replay missing: noise floor assumed 0'
+    if missing:
+        result['warning'] = nxt
     if spec.get('reference'):
         ref = {x: get(spec['reference'][x]) for x in ('xT', 'xI') if x in spec['reference']}
         dev = {}
         for x, r in ref.items():
             dev[x] = dict(T=d(o['T(' + x + ')'], r), I=d(o['I(' + x + ')'], r))
-            dev[x]['farther'] = 'T' if dev[x]['T'] > dev[x]['I'] else 'I'
+            dev[x]['farther'] = None if dev[x]['T'] == dev[x]['I'] else max(dev[x], key=dev[x].get)
         result['reference_deviation'] = dev
     return result
 
 
 def perturbation(spec, base='.'):
     get = lambda ref: _array(ref, base)
-    mask = get(spec['mask']).astype(bool) if spec.get('mask') else None
+    mask = get(spec['mask']) if spec.get('mask') else None
     alphas = spec['alphas']
     if len(alphas) < 2 or len(spec['T']) != len(alphas) or len(spec['I']) != len(alphas) or alphas[0] != 0:
         raise ValueError('alphas start at 0 and match T/I output counts')

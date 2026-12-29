@@ -140,9 +140,10 @@ def _read(path):
     return state
 
 
-def _write(path, state, *, create=False):
+def _write(path, state, *, create=False, compact=False):
     path = Path(path)
-    data = json.dumps(state, indent=2, ensure_ascii=False, allow_nan=False) + '\n'
+    style = dict(separators=(',', ':')) if compact else dict(indent=2)
+    data = json.dumps(state, ensure_ascii=False, allow_nan=False, **style) + '\n'
     stream = NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(stream.name)
     try:

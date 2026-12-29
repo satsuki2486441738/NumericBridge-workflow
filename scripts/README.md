@@ -86,6 +86,18 @@ python -B scripts/benchmark_diagnosis.py --baseline /path/to/previous --candidat
 
 Each block rotates three variants. The previous revision and the new split path both use `triage → init → record → next`. The compact path uses `start → record --next`. Each receives the same synthetic reports, real acceptance results and scripted findings. Inspect the saved stdout and per-case assertions before comparing block medians. Timing covers CLI subprocesses only. Tokens count stdout with `o200k_base`. The targeted checks exercise known edge cases and controls. They do not estimate field accuracy or model usage.
 
+### Reproduce multi-step cross-replay
+
+Run [benchmark_replay_round.py](benchmark_replay_round.py) on POSIX with NumPy, tiktoken and cached `o200k_base`.
+
+```sh
+python -B scripts/benchmark_replay_round.py --baseline /path/to/original --previous /path/to/previous --candidate . --trials 5 --output /path/to/new.json
+```
+
+Ten deterministic CPU cases rotate five arms. The baseline, previous revision and split candidate each use one `round` per selection and one `cross` per executed check. The summary arm adds `--summary` to `round`. The automatic arm invokes [offline replay](../skills/precision-repair/references/offline-replay.md) once. Every arm stops immediately on a candidate or invalid replay. Check the identical evidence, outcomes, remaining limits and stopping points before comparing medians. The real FP32 gate checks the original endpoint and a scripted single change at the expected location where applicable. A second error must keep the endpoint failing.
+
+Timing covers CLI processes. It excludes generating inputs, the split client's ledger updates, scoring, endpoint checks and a separate automatic resume. Count normalized commands and literal stdout separately. No model, accelerator, account usage or training throughput is measured.
+
 ### Reproduce repair decisions
 
 Run the same [repair fixture](benchmark_repair.py) from each clean checkout root. Use Python 3.12 with NumPy, tiktoken and the cached o200k_base tokenizer. Set SCRIPT to the absolute path of the new fixture. The command below uses the current checkout's tools.

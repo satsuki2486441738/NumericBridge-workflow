@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Decide the next bounded diagnosis action without launching anything.
 
-Call: python scripts/diagnostic_round.py round|probe --input FILE
+Call: python scripts/diagnostic_round.py round|probe --input FILE [--summary]
 Inputs: a diagnostic round ledger or an exact native probe control (v1).
 Output: a JSON action, budget and evidence guards. Exit 2 on invalid input.
 
@@ -289,6 +289,15 @@ def next_action(document):
                                        estimated_accelerator_seconds=estimate)
     if running:
         return dict(output, action='reconcile_running', jobs=running, independent_check=chosen)
+    review = _object(document.get('replay_session', {}), 'replay_session').get('review')
+    if review is not None:
+        _object(review, 'review')
+        cid = _text(review.get('check_id'), 'review.check_id')
+        if cid not in settled:
+            raise ValueError('review requires a finished check')
+        output.pop('selection', None)
+        return dict(output, action='review', check_id=cid, reason=_text(review.get('reason'), 'review.reason'),
+                    next=_text(review.get('next'), 'review.next'))
     if chosen is not None:
         return dict(output, action='run_check', check_id=chosen)
     if closure is not None:
@@ -307,18 +316,44 @@ def next_action(document):
     return dict(output, action='summarize', reason='no executable check remains; record the evidence boundary or a concrete next check')
 
 
+def summary(report):
+    """Project a validated decision. The ledger retains every settled outcome."""
+    result = {k: v for k, v in report.items() if k != 'settled'}
+    unusable = []
+    for row in report['settled']:
+        if row['usable_result']:
+            continue
+        item = dict(id=row['id'], outcome=row['outcome'])
+        if row['diagnostic_only']:
+            item['diagnostic_only'] = True
+        gate = row['probe_control']
+        if gate and gate['reasons']:
+            item['reasons'] = gate['reasons']
+        unusable.append(item)
+    if unusable:
+        result['unusable'] = unusable
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('command', choices=('round', 'probe'))
     parser.add_argument('--input', type=Path, required=True)
+    parser.add_argument('--summary', action='store_true',
+                        help='round only: omit settled history, keep unusable IDs and probe failures')
     args = parser.parse_args(argv)
     try:
         document = json.loads(args.input.read_text(encoding='utf-8'))
         report = (next_action if args.command == 'round' else probe_control)(document)
+        if args.summary:
+            if args.command != 'round':
+                raise ValueError('--summary requires round')
+            report = summary(report)
     except (OSError, ValueError, TypeError) as exc:
         print(json.dumps(dict(status='invalid', reason=str(exc))))
         return 2
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    style = dict(separators=(',', ':')) if args.summary else dict(indent=2)
+    print(json.dumps(report, ensure_ascii=False, **style))
     return 0
 
 

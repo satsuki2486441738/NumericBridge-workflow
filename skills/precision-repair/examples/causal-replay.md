@@ -39,9 +39,9 @@ python scripts/replay.py cross --spec cross.json --output cross-report.json
 | `R` ≈ 1e-7, `S` ≈ 4e-4, `C_natural` ≈ 5e-4 | `local_source_candidate`; the reference names the deviating side |
 | `R` ≈ 1e-7, `S` ≈ 2e-7, `P` ≈ `C_natural` | `propagation_candidate`; move upstream |
 | `P / C_in` > 2 on either side | adds `amplification_supported`; perturb along `xI − xT` |
-| `R` ≈ `C_natural` | `replay_invalid`; fix capture or state restoration first |
+| Missing or aliased self controls, or `R` ≈ `C_natural` | `replay_invalid`. Check capture or state restoration first. |
 
-For a backward boundary, replay with the same incoming gradient on both sides.
+For a backward boundary, replay with the same incoming gradient on both sides. Use distinct replay and native capture references per side, complete masks and aligned nonzero tokens. For multiple boundaries see [offline replay](../references/offline-replay.md).
 
 ## RL at a rollout boundary
 
