@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from tools import workflow
 from tools.continuation import _decide, _prompt, continue_case
 from tools.workflow import init_plan, inspect_workflow, main, run_workflow
 
@@ -19,6 +20,46 @@ def stages(plan):
 
 
 class WorkflowReadinessTests(unittest.TestCase):
+    def test_executable_digest_reuse_is_scoped_to_one_inspection(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path, workspace = root / 'plan', root / 'work'
+            stage = dict(skill='precision-compare', timeout=10, outputs=dict(out='ok'),
+                         argv=[sys.executable, '-c', 'from pathlib import Path; Path("{run}/ok").touch()'])
+            path.write_text(json.dumps(dict(schema_version=1, id='shared', budget_seconds=60,
+                                            stages=[dict(stage, id=i) for i in ('A', 'B', 'C')])))
+            with patch.object(workflow, 'fingerprint', wraps=workflow.fingerprint) as reads:
+                def count():
+                    return sum(Path(args[0]) == Path(sys.executable).resolve() for args, _ in reads.call_args_list)
+
+                self.assertEqual(run_workflow(path, workspace)['status'], 'completed')
+                self.assertEqual(count(), 6)  # fresh bytes before and after each launch
+                reads.reset_mock()
+                for n in (1, 2):
+                    self.assertEqual(inspect_workflow(path, workspace)['status'], 'completed')
+                    self.assertEqual(count(), n)
+                state = json.loads((workspace / 'state.json').read_text())
+                Path(state['history'][0]['outputs']['out']['path']).write_text('changed')
+                self.assertEqual(inspect_workflow(path, workspace)['next_action']['stage'], 'A')
+
+    def test_replaced_binary_invalidates_a_read_only_snapshot(self):
+        with TemporaryDirectory() as directory:
+            binary = Path(directory) / 'program'
+            binary.write_text('original')
+            cache = {}
+            old = workflow._binary_identity(binary, cache)
+            original_time = binary.stat().st_mtime_ns
+            other = binary.with_suffix('.new')
+            other.write_text('modified')
+            os.utime(other, ns=(original_time, original_time))
+            other.replace(binary)
+            current = workflow._binary_identity(binary, cache)
+            self.assertNotEqual(old, current)
+            self.assertEqual(current, workflow.fingerprint(binary))
+            binary.unlink()
+            with self.assertRaises(OSError):
+                workflow._binary_identity(binary, cache)
+
     def test_default_has_no_standalone_preflight(self):
         plan = stages(init_plan('inference', ['A', 'B']))
         self.assertFalse(any(name.startswith('preflight-') for name in plan))

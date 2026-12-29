@@ -121,6 +121,10 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def fingerprint(path, symlinks=True, ancestors=frozenset()):
     """Content identity for selected local files/directories, detecting changing files."""
     path = Path(path)
@@ -141,8 +145,7 @@ def fingerprint(path, symlinks=True, ancestors=frozenset()):
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             h.update(chunk)
     after = path.stat()
-    stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-    _require(stamp(before) == stamp(after), 'file changed while hashing: ' + str(path))
+    _require(_stamp(before) == _stamp(after), 'file changed while hashing: ' + str(path))
     return dict(kind='file', sha256=h.hexdigest(), bytes=after.st_size)
 
 
@@ -266,7 +269,20 @@ def workspace_lock(workspace):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def _signature(stage, root, completed, workload):
+def _binary_identity(path, cache):
+    """Share a resolved executable's digest only during a single read-only walk."""
+    if cache is None:
+        return fingerprint(path)
+    stamp = _stamp(path.stat())
+    if path in cache and cache[path][0] == stamp:
+        return cache[path][1]
+    identity = fingerprint(path)
+    _require(_stamp(path.stat()) == stamp, 'executable changed while hashing: ' + str(path))
+    cache[path] = stamp, identity
+    return identity
+
+
+def _signature(stage, root, completed, workload, *, binaries=None):
     inputs = {name: fingerprint(root / name) for name in stage['inputs']}
     deps = {}
     for name in stage['depends_on']:
@@ -291,7 +307,7 @@ def _signature(stage, root, completed, workload):
         candidate = root / program
         resolved = (str(candidate) if candidate.is_file() else None) if '/' in program else shutil.which(program, path=child_env.get('PATH', os.defpath))
         selected = {p.resolve() for p in (candidate, Path(resolved) if resolved else candidate) if p.is_file()}
-        executables[name] = {str(p): fingerprint(p) for p in sorted(selected)}
+        executables[name] = {str(p): _binary_identity(p, binaries) for p in sorted(selected)}
     if execution is not None:
         inputs['execution:' + str(execution)] = fingerprint(execution)
     keys = sorted(set(ENV_KEYS) | set(stage['env_keys']))
@@ -528,14 +544,14 @@ def _finish(root, stage, receipt, key, completed, folder, command, workload):
 
 
 def _prepare(spec, root, stage, workspace, state, completed, entries, execute, forced, reserved, deadline,
-             live_dependents, retry_failed):
+             live_dependents, retry_failed, binaries):
     """Reuse or recover a ready stage, or return an action dict or a launch (key, identity, timeout)."""
     name, workload = stage['id'], spec.get('workload', {})
     latest = _latest(state, name)
     if latest and name not in forced and latest['status'] == 'interrupted':
         return _action(stage, latest['reason'], latest, state='interrupted')
     try:
-        identity = _signature(stage, root, completed, workload)
+        identity = _signature(stage, root, completed, workload, binaries=binaries)
         key = _digest(identity)
     except (OSError, ValueError) as exc:
         return _action(stage, str(exc))
@@ -594,6 +610,7 @@ def _prepare(spec, root, stage, workspace, state, completed, entries, execute, f
 
 def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None, jobs=1, retry_failed=None):
     completed, entries, actions = {}, [], []
+    binaries = None if execute else {}
     workload = spec.get('workload', {})
     forced = set(refresh)
     _require(forced <= {s['id'] for s in stages}, 'unknown refresh stage')
@@ -637,7 +654,7 @@ def _walk(spec, root, stages, workspace, state, execute, refresh, deadline=None,
                     reserved = observed_budget + sum(r['timeout'] for _, r, _ in running.values())
                     outcome = _prepare(spec, root, stage, workspace, state, completed, entries,
                                        execute, forced, reserved, deadline, live_dependents.get(stage['id']),
-                                       retry_failed or {})
+                                       retry_failed or {}, binaries)
                     if isinstance(outcome, dict) and outcome['state'] == 'budget' and running:
                         break  # wait for running stages to release their reserved budget
                     pending.remove(stage)
